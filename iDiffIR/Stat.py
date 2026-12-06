@@ -31,6 +31,7 @@ import iDiffIR.multi_test as multi_test
 sys.setrecursionlimit(10000)
 from multiprocessing import Pool, freeze_support, Queue, Process
 from iDiffIR.BamfileIO import *
+from iDiffIR.execution import execute_tasks
 from numpy.linalg import norm
 EPS=10**-5
 
@@ -290,6 +291,35 @@ def computeNormFactorsAdj( geneRecords, f1Dict, f2Dict, verbose=False ):
 
     return f1ExonExp, f2ExonExp, f1IntronExp, f2IntronExp, k
 
+class _ListQueue:
+    """In-memory single-item queue adapter for legacy worker compatibility."""
+
+    def __init__(self, items):
+        self._items = list(items)
+
+    def get(self):
+        return self._items.pop(0)
+
+    def put(self, item):
+        self._items.append(item)
+
+
+def _compute_single_gene_ir(task):
+    """Execute IR statistics for one ``(gene, nspace, f1LNorm, f2LNorm)`` tuple."""
+    in_queue = _ListQueue([task, "STOP"])
+    out_queue = _ListQueue([])
+    procGeneStatsIR(in_queue, out_queue)
+    return out_queue.get()
+
+
+def _compute_single_gene_se(task):
+    """Execute SE statistics for one ``(gene, nspace, f1LNorm, f2LNorm)`` tuple."""
+    in_queue = _ListQueue([task, "STOP"])
+    out_queue = _ListQueue([])
+    procGeneStatsSE(in_queue, out_queue)
+    return out_queue.get()
+
+
 def procGeneStatsIR( tasks, test_status):
     """Wrapper to compute IR statistics for a gene
     """
@@ -391,10 +421,14 @@ def procGeneStatsIR( tasks, test_status):
                 ratA1 = min(1.0, numpy.mean(f1Intexp/f1expr)+EPS)
                 ratA2 = min(1.0, numpy.mean(f2Intexp/f2expr)+EPS)
 
-                # get expressed junctions encompassing intron
-                irJcts = filter( lambda sj: sj[0] <= s+1 and sj[1] >= e-1, allJcts)
-                irJcts1 = numpy.array([ sum( [f1Juncs[i].get(sj, 0) for sj in irJcts] ) for i in range(len(f1LNorm))  ])
-                irJcts2 = numpy.array([ sum( [f2Juncs[i].get(sj, 0) for sj in irJcts] ) for i in range(len(f2LNorm))  ])
+                # Materialize common junctions encompassing intron so all replicates/factors read them.
+                irJcts = [sj for sj in allJcts if sj[0] <= s + 1 and sj[1] >= e - 1]
+                irJcts1 = numpy.array(
+                    [sum(f1Juncs[i].get(sj, 0) for sj in irJcts) for i in range(len(f1LNorm))]
+                )
+                irJcts2 = numpy.array(
+                    [sum(f2Juncs[i].get(sj, 0) for sj in irJcts) for i in range(len(f2LNorm))]
+                )
                 irJcts1A = numpy.array([max(f1Intexp[i], irJcts1[i])+EPS for i in range(len(irJcts1))])
                 irJcts2A = numpy.array([max(f2Intexp[i], irJcts2[i])+EPS for i in range(len(irJcts2))])
                 ratR1 = numpy.mean(f1Intexp/irJcts1A)
@@ -548,7 +582,12 @@ def testIR(geneRecords, aVals, nspace):
         mu = numpy.mean(X)
         #mu = numpy.median(X)
 
-        sigma = numpy.std(X)
+        sigma = float(numpy.std(X))
+        if sigma == 0.0:
+            raise ValueError(
+                "Cannot compute Z-scores for zero-variance IR statistic population "
+                f"(tested_events={len(X)}, pseudocount={aVals[aidx]})."
+            )
 
         pvals = [ ]
         N = len(geneRecords)
@@ -616,41 +655,41 @@ def computeIRStatistics(geneRecords, nspace, validChroms, f1LNorm, f2LNorm):
     aVals = range(nspace.krange[0], nspace.krange[1]+1)
     geneStatus = { }
 
-    # parallel call
-    if 1:
-        task_queue = Queue()
-        status_queue = Queue()
-        nTasks = 0
-        for gene in geneRecords:
-            if gene.chrom in validChroms:
-                task_queue.put( (gene, nspace, f1LNorm, f2LNorm) )
-                nTasks += 1
+    # parallel/serial execution via managed worker pool with failure propagation
+    tasks = [
+        (gene, nspace, f1LNorm, f2LNorm)
+        for gene in geneRecords
+        if gene.chrom in validChroms
+    ]
+    results = execute_tasks(
+        _compute_single_gene_ir,
+        tasks,
+        procs=nspace.procs,
+        on_result=lambda _result: indicator.update(),
+        task_label="compute_ir_statistics",
+    )
+    for result in results:
+        if len(result) > 2:
+            geneStatus[result[0]] = result[2:]
 
-        for _ in range(nspace.procs):
-            task_queue.put('STOP')
-
-        for _ in range(nspace.procs):
-            Process(target=procGeneStatsIR,
-                    args=(task_queue, status_queue)).start()
-
-        for _ in range(nTasks):
-            result = status_queue.get()
-            if len(result) > 2:
-                geneStatus[result[0]] = result[2:]
-            indicator.update()
-
-        for gene in geneRecords:
-            if gene.gid in geneStatus:
-                gene.IRexp, gene.IRfc, gene.IRTested,\
-                    gene.IRstat, gene.IRArat1, \
-                    gene.IRArat2, gene.IRRrat1, \
-                    gene.IRRrat2 = geneStatus[gene.gid]
-                gene.IRGTested = True
-                gene.IRQvals = [ list() for _ in gene.introns]
-                gene.IRZ     = [ list() for _ in gene.introns]
-                gene.IRPvals = [ list() for _ in gene.introns]
-            else:
-                gene.IRGTested = False
+    for gene in geneRecords:
+        if gene.gid in geneStatus:
+            (
+                gene.IRexp,
+                gene.IRfc,
+                gene.IRTested,
+                gene.IRstat,
+                gene.IRArat1,
+                gene.IRArat2,
+                gene.IRRrat1,
+                gene.IRRrat2,
+            ) = geneStatus[gene.gid]
+            gene.IRGTested = True
+            gene.IRQvals = [list() for _ in gene.introns]
+            gene.IRZ = [list() for _ in gene.introns]
+            gene.IRPvals = [list() for _ in gene.introns]
+        else:
+            gene.IRGTested = False
 
     indicator.finish()
     testIR(geneRecords, aVals, nspace)
@@ -861,8 +900,15 @@ def testSE(geneRecords, aVals, nspace):
                                                     for t in range(len(geneRecords[i].SEstat)) \
                                                     if geneRecords[i].SETested[t] and geneRecords[i].SEGTested]) \
                                        for i in range(len(geneRecords)) if geneRecords[i].SEGTested]) )
+        if not X:
+            continue
         mu = numpy.mean(X)
-        sigma = numpy.std(X)
+        sigma = float(numpy.std(X))
+        if sigma == 0.0:
+            raise ValueError(
+                "Cannot compute Z-scores for zero-variance SE statistic population "
+                f"(tested_events={len(X)}, pseudocount={aVals[aidx]})."
+            )
         pvals = [ ]
         N = len(geneRecords)
         # Assign z-scores and pvalues
@@ -931,53 +977,35 @@ def computeSEStatistics(geneRecords, nspace, validChroms, f1LNorm, f2LNorm):
     intronExp = [ ] # list of exonic expression across all genes
     if nspace.verbose:
         sys.stderr.write('Computing differential splicing scores...\n')
-    status_queue = Queue()
-    aVals = range(nspace.krange[0], nspace.krange[1]+1)
-    geneStatus = { }
-    # parallel call
-    if True:
-        #freeze_support()
-        task_queue = Queue()
-        nTasks = 0
-        for gene in geneRecords:
-            if gene.chrom in validChroms:
-                task_queue.put( (gene, nspace, f1LNorm, f2LNorm) )
-                nTasks += 1
-            else:
-                gene.SEGTested = False
-        for _ in range(nspace.procs):
-            Process(target=procGeneStatsSE,
-                    args=(task_queue, status_queue)).start()
+    aVals = range(nspace.krange[0], nspace.krange[1] + 1)
+    geneStatus = {}
+    tasks = []
+    for gene in geneRecords:
+        if gene.chrom in validChroms:
+            tasks.append((gene, nspace, f1LNorm, f2LNorm))
+        else:
+            gene.SEGTested = False
 
-        for _ in range(nspace.procs):
-            task_queue.put('STOP')
+    results = execute_tasks(
+        _compute_single_gene_se,
+        tasks,
+        procs=nspace.procs,
+        on_result=lambda _result: indicator.update(),
+        task_label="compute_se_statistics",
+    )
+    for result in results:
+        if len(result) > 2:
+            geneStatus[result[0]] = result[2:]
 
-        for _ in range(nTasks):
-            result = status_queue.get()
-            if len(result) > 2:
-                geneStatus[result[0]] = result[2:]
-            indicator.update()
-        for gene in geneRecords:
-            if gene.gid in geneStatus:
-                gene.SEexp, gene.SEfc, gene.SETested, gene.SEstat = geneStatus[gene.gid]
-                gene.SEGTested = True
-                gene.SEQvals = [ list() for _ in gene.flavorDict['SE']]
-                gene.SEZ     = [ list() for _ in gene.flavorDict['SE']]
-                gene.SEPvals = [ list() for _ in gene.flavorDict['SE']]
-
-            else:
-                gene.SEGTested = False
-
-    else:
-        # serial call
-        for gene in geneRecords:
-            # skip genes not in bamfiles
-            if gene.chrom not in validChroms:
-                gene.SEGTested = False
-                continue
-
-            res = procGeneStatsSE((gene, nspace, f1LNorm, f2LNorm), status_queue)
-            indicator.update()
+    for gene in geneRecords:
+        if gene.gid in geneStatus:
+            gene.SEexp, gene.SEfc, gene.SETested, gene.SEstat = geneStatus[gene.gid]
+            gene.SEGTested = True
+            gene.SEQvals = [list() for _ in gene.flavorDict["SE"]]
+            gene.SEZ = [list() for _ in gene.flavorDict["SE"]]
+            gene.SEPvals = [list() for _ in gene.flavorDict["SE"]]
+        else:
+            gene.SEGTested = False
     indicator.finish()
     testSE(geneRecords, aVals, nspace)
 
@@ -1139,5 +1167,5 @@ def zscore( x, mu=0, sigma=1.0 ):
     return ( x - mu ) / float(sigma)
 
 
-if __name__ == '__main__':
-    raise 'Supporting module only'
+if __name__ == "__main__":
+    raise RuntimeError("Supporting module only")

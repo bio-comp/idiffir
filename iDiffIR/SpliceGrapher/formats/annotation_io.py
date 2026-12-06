@@ -61,7 +61,7 @@ def _stable_db_path(source_path: Path, cache_dir: Path | None) -> Path:
 def _create_db(path: Path, cache_dir: Path | None = None) -> gffutils.FeatureDB:
     """Build and return a fresh ``gffutils.FeatureDB`` from ``path``."""
     db_path = _stable_db_path(path, cache_dir)
-    gffutils.create_db(
+    return gffutils.create_db(
         str(path),
         dbfn=str(db_path),
         force=True,
@@ -71,7 +71,6 @@ def _create_db(path: Path, cache_dir: Path | None = None) -> gffutils.FeatureDB:
         disable_infer_genes=False,
         disable_infer_transcripts=False,
     )
-    return gffutils.FeatureDB(str(db_path), keep_order=True)
 
 
 def _transcript_gene_map(db: gffutils.FeatureDB) -> dict[str, str]:
@@ -340,7 +339,10 @@ def load_gene_models(path: str, **args) -> GeneModel:
 
     cache_dir = args.get("cache_dir")
     db = _create_db(model_path, Path(cache_dir) if cache_dir else None)
-    model = _build_gene_model_from_db(db)
+    try:
+        model = _build_gene_model_from_db(db)
+    finally:
+        db.conn.close()
 
     outdir = args.get("outdir")
     if outdir:

@@ -33,7 +33,7 @@ from iDiffIR.BamfileIO import *
 
 #warnings.filterwarnings('ignore')
 from matplotlib import rc
-rc('text', usetex=True)
+rc('text', usetex=False)
 import numpy as np
 DEFAULT_FONT   = 12
 DEFAULT_HEIGHT = 11.0
@@ -60,7 +60,6 @@ def plotGBCs(f1Codes, f2Codes, f1Cnt, f2Cnt, rmi, odir=os.getcwd() ):
 
     plt.cla()
     plt.figure()
-    plt.hold(True)
     for i in range(numClusts):
         plt.plot(f1Codes[0][i], '--', marker='.', lw=2, label=L[i])
     plt.legend(ncol=5, loc='upper center')
@@ -68,10 +67,8 @@ def plotGBCs(f1Codes, f2Codes, f1Cnt, f2Cnt, rmi, odir=os.getcwd() ):
     plt.ylabel('Proportion of reads')
     plt.xticks(range(10), range(1,11))
     plt.savefig(os.path.join(odir, 'figures', 'f1codes.pdf') )
-    plt.hold(False)
     plt.cla()
     plt.figure()
-    plt.hold(True)
     for i in range(numClusts):
         plt.plot(f2Codes[0][f2map[i]], '--', marker='.', lw=2,label=L[i])
     plt.legend(ncol=5, loc='upper center')
@@ -79,7 +76,6 @@ def plotGBCs(f1Codes, f2Codes, f1Cnt, f2Cnt, rmi, odir=os.getcwd() ):
     plt.ylabel('Proportion of reads')
     plt.xticks(range(10), range(1,11))
     plt.savefig(os.path.join( odir, 'figures', 'f2codes.pdf') )
-    plt.hold(False)
     plt.close()
     with open( os.path.join(odir, 'lists', 'curveCounts.txt'), 'w') as fout:
         fout.write( 'f1: %s\n' % ( ','.join( [ '%s:%d' % (L[key], f1Cnt[key]) for key in f1Cnt])))

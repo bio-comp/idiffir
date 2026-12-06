@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import configparser
 import json
+import stat
 import tempfile
 import zipfile
 from dataclasses import dataclass
-from enum import Enum
-from pathlib import Path
+from enum import StrEnum
+from pathlib import Path, PurePosixPath
 from typing import Protocol, TypedDict, TypeVar
 
 import numpy as np
@@ -22,7 +23,7 @@ from iDiffIR.SpliceGrapher.predict.model_schema import (
 )
 
 
-class LegacyCompareStatus(str, Enum):
+class LegacyCompareStatus(StrEnum):
     """Report status for legacy fixture comparison."""
 
     COMPLETED = "completed"
@@ -201,9 +202,7 @@ def load_labeled_fasta(path: Path) -> tuple[list[str], np.ndarray]:
         raise ValueError(f"No labeled FASTA records found in {path}")
     if len(set(labels)) < 2:
         observed_labels = sorted(set(labels))
-        raise ValueError(
-            f"Expected at least two classes in {path}, got labels {observed_labels}"
-        )
+        raise ValueError(f"Expected at least two classes in {path}, got labels {observed_labels}")
 
     return sequences, np.asarray(labels, dtype=np.int64)
 
@@ -372,6 +371,55 @@ def _compare_legacy_fixture(
     return _compare_with_fixture(pipeline, fixture)
 
 
+def _resolve_contained_path(root: Path, raw_path: str, *, field_name: str) -> Path:
+    """Resolve ``raw_path`` strictly within ``root``, rejecting traversal or absolute escapes."""
+    if not raw_path or raw_path.startswith("/") or raw_path.startswith("\\"):
+        raise ValueError(f"Unsafe absolute path in {field_name}: '{raw_path}'")
+    posix_parts = PurePosixPath(raw_path.replace("\\", "/")).parts
+    if any(part in {"..", ""} for part in posix_parts):
+        raise ValueError(f"Unsafe path traversal in {field_name}: '{raw_path}'")
+    resolved_root = root.resolve()
+    candidate = (resolved_root / Path(*posix_parts)).resolve()
+    if not candidate.is_relative_to(resolved_root):
+        raise ValueError(
+            f"Path in {field_name} ('{raw_path}') escapes archive root '{resolved_root}'."
+        )
+    return candidate
+
+
+def _safe_extract_zip(archive_path: Path, destination: Path) -> None:
+    """Validate every ZIP entry before extraction, rejecting traversal and symlinks."""
+    resolved_dest = destination.resolve()
+    with zipfile.ZipFile(archive_path, "r") as bundle:
+        for info in bundle.infolist():
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise ValueError(
+                    f"Refusing to extract symlink entry '{info.filename}' from {archive_path}"
+                )
+            raw_name = info.filename
+            if raw_name.startswith("/") or raw_name.startswith("\\"):
+                raise ValueError(
+                    f"Refusing to extract absolute path '{raw_name}' from {archive_path}"
+                )
+            normalized_parts = PurePosixPath(raw_name.replace("\\", "/")).parts
+            if any(part == ".." for part in normalized_parts):
+                raise ValueError(
+                    f"Refusing to extract traversal path '{raw_name}' from {archive_path}"
+                )
+            if not normalized_parts:
+                continue
+            target = (resolved_dest / Path(*normalized_parts)).resolve()
+            if target != resolved_dest and not target.is_relative_to(resolved_dest):
+                raise ValueError(f"Refusing to extract path escaping destination: '{raw_name}'")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(info, "r") as src, target.open("wb") as dst:
+                dst.write(src.read())
+
+
 def migrate_archive(archive_path: Path, output_root: Path) -> ArchiveMigrationReport:
     """Migrate one legacy zip archive into joblib models plus metadata."""
     _require_ml_stack()
@@ -388,20 +436,29 @@ def migrate_archive(archive_path: Path, output_root: Path) -> ArchiveMigrationRe
     species_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix=f"{archive_path.stem}_") as tmp_dir:
-        with zipfile.ZipFile(archive_path, "r") as bundle:
-            bundle.extractall(tmp_dir)
         extracted_root = Path(tmp_dir)
+        _safe_extract_zip(archive_path, extracted_root)
         cfg_files = sorted(extracted_root.glob("*.cfg"))
         if not cfg_files:
             raise ValueError(f"No .cfg files found in {archive_path}")
 
         for cfg_path in cfg_files:
             config = load_classifier_config(cfg_path)
-            fasta_path = extracted_root / config.fasta_path
+            fasta_path = _resolve_contained_path(
+                extracted_root,
+                config.fasta_path,
+                field_name=f"{cfg_path.name}:fasta_path",
+            )
             if not fasta_path.exists():
                 raise FileNotFoundError(
                     "Missing FASTA "
                     f"`{config.fasta_path}` referenced by `{cfg_path.name}` in {archive_path}"
+                )
+            if config.svm_path:
+                _resolve_contained_path(
+                    extracted_root,
+                    config.svm_path,
+                    field_name=f"{cfg_path.name}:svm_path",
                 )
 
             sequences, labels = load_labeled_fasta(fasta_path)

@@ -1,17 +1,19 @@
-"""Schema helpers for PyML -> scikit-learn classifier migration artifacts."""
+"""Pydantic v2 schema models for PyML -> scikit-learn classifier migration artifacts."""
 
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass
-from enum import Enum
+import math
+from collections.abc import Mapping
+from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Literal
 
-SCHEMA_VERSION = "1"
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+SCHEMA_VERSION: Literal["1"] = "1"
 
 
-class ClassifierTask(str, Enum):
+class ClassifierTask(StrEnum):
     """Supported task types for migrated classifier artifacts."""
 
     SITE_ACCEPTOR = "site_acceptor"
@@ -19,22 +21,24 @@ class ClassifierTask(str, Enum):
     GAP = "gap"
 
 
-class ArtifactFormat(str, Enum):
+class ArtifactFormat(StrEnum):
     """Supported serialization formats for migrated classifier assets."""
 
     JOBLIB = "joblib"
+    SKOPS = "skops"
 
 
-@dataclass(frozen=True)
-class FeatureMapping:
+class FeatureMapping(BaseModel):
     """Maps one legacy feature name to the new extractor output name."""
 
-    legacy_name: str
-    sklearn_name: str
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    legacy_name: str = Field(min_length=1)
+    sklearn_name: str = Field(min_length=1)
     notes: str = ""
 
     def to_dict(self) -> dict[str, str]:
-        """Serializes this feature mapping to a dict."""
+        """Serialize this feature mapping to a JSON-compatible dictionary."""
         return {
             "legacy_name": self.legacy_name,
             "sklearn_name": self.sklearn_name,
@@ -42,97 +46,107 @@ class FeatureMapping:
         }
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> FeatureMapping:
-        """Builds a feature mapping from a dict payload."""
-        return cls(
-            legacy_name=str(value["legacy_name"]),
-            sklearn_name=str(value["sklearn_name"]),
-            notes=str(value.get("notes", "")),
-        )
+    def from_dict(cls, value: Mapping[str, object]) -> FeatureMapping:
+        """Validate and construct a feature mapping from a mapping payload."""
+        if not isinstance(value, Mapping):
+            raise ValueError(f"Expected mapping for FeatureMapping, got {type(value).__name__}")
+        return cls.model_validate(dict(value))
 
 
-@dataclass(frozen=True)
-class ModelMetadata:
-    """Normalized metadata stored next to migrated model artifacts."""
+class ModelMetadata(BaseModel):
+    """Validated metadata stored alongside migrated model artifacts."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     classifier_task: ClassifierTask
     artifact_format: ArtifactFormat
-    artifact_path: str
-    sklearn_version: str
-    feature_extractor: str
-    feature_mappings: tuple[FeatureMapping, ...]
+    artifact_path: str = Field(min_length=1)
+    sklearn_version: str = Field(min_length=1)
+    feature_extractor: str = Field(min_length=1)
+    feature_mappings: tuple[FeatureMapping, ...] = ()
     threshold: float | None = None
     legacy_config_path: str | None = None
     legacy_svm_path: str | None = None
     schema_version: str = SCHEMA_VERSION
 
-    def to_dict(self) -> dict[str, Any]:
-        """Serializes model metadata to a JSON-compatible dict."""
-        return {
-            "schema_version": self.schema_version,
-            "classifier_task": self.classifier_task.value,
-            "artifact_format": self.artifact_format.value,
-            "artifact_path": self.artifact_path,
-            "sklearn_version": self.sklearn_version,
-            "feature_extractor": self.feature_extractor,
-            "feature_mappings": [mapping.to_dict() for mapping in self.feature_mappings],
-            "threshold": self.threshold,
-            "legacy_config_path": self.legacy_config_path,
-            "legacy_svm_path": self.legacy_svm_path,
-        }
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _validate_schema_version(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError(f"Expected string 'schema_version', got {type(value).__name__}.")
+        if value != SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported model schema version '{value}'; expected '{SCHEMA_VERSION}'."
+            )
+        return value
+
+    @field_validator(
+        "artifact_path",
+        "sklearn_version",
+        "feature_extractor",
+        mode="before",
+    )
+    @classmethod
+    def _require_strict_str(cls, value: object, info: object) -> str:
+        field_name = getattr(info, "field_name", "field")
+        if not isinstance(value, str):
+            raise ValueError(f"Expected string for '{field_name}', got {type(value).__name__}")
+        return value
+
+    @field_validator("legacy_config_path", "legacy_svm_path", mode="before")
+    @classmethod
+    def _require_optional_strict_str(cls, value: object, info: object) -> str | None:
+        if value is None:
+            return None
+        field_name = getattr(info, "field_name", "field")
+        if not isinstance(value, str):
+            raise ValueError(
+                f"Expected string or None for '{field_name}', got {type(value).__name__}"
+            )
+        return value
+
+    @field_validator("threshold", mode="before")
+    @classmethod
+    def _validate_threshold(cls, value: object) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"Expected finite int/float or None for 'threshold', got {type(value).__name__}"
+            )
+        numeric = float(value)
+        if not math.isfinite(numeric):
+            raise ValueError("'threshold' must be a finite number")
+        return numeric
+
+    @field_validator("feature_mappings", mode="before")
+    @classmethod
+    def _validate_feature_mappings(cls, value: object) -> tuple[object, ...]:
+        if isinstance(value, (list, tuple)):
+            return tuple(value)
+        raise ValueError(f"Expected 'feature_mappings' to be a list, got {type(value).__name__}")
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize model metadata to a JSON-compatible dictionary."""
+        return self.model_dump(mode="json")
 
     @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> ModelMetadata:
-        """Builds model metadata from a dict payload."""
-        schema_version = str(value.get("schema_version", SCHEMA_VERSION))
-        if schema_version != SCHEMA_VERSION:
-            raise ValueError(
-                f"Unsupported model schema version '{schema_version}'; expected '{SCHEMA_VERSION}'."
-            )
-
-        mappings = tuple(
-            FeatureMapping.from_dict(item) for item in value.get("feature_mappings", [])
-        )
-        return cls(
-            classifier_task=ClassifierTask(value["classifier_task"]),
-            artifact_format=ArtifactFormat(value["artifact_format"]),
-            artifact_path=str(value["artifact_path"]),
-            sklearn_version=str(value["sklearn_version"]),
-            feature_extractor=str(value["feature_extractor"]),
-            feature_mappings=mappings,
-            threshold=_as_optional_float(value.get("threshold")),
-            legacy_config_path=_as_optional_str(value.get("legacy_config_path")),
-            legacy_svm_path=_as_optional_str(value.get("legacy_svm_path")),
-            schema_version=schema_version,
-        )
+    def from_dict(cls, value: Mapping[str, object]) -> ModelMetadata:
+        """Validate and build model metadata from a mapping payload."""
+        if not isinstance(value, Mapping):
+            raise ValueError(f"Expected mapping for ModelMetadata, got {type(value).__name__}")
+        return cls.model_validate(dict(value))
 
 
 def save_model_metadata(metadata: ModelMetadata, output_path: Path) -> None:
-    """Saves model metadata as JSON."""
+    """Persist validated model metadata using Pydantic native JSON serialization."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
-        json.dumps(metadata.to_dict(), indent=2, sort_keys=True) + "\n",
+        metadata.model_dump_json(indent=2) + "\n",
         encoding="utf-8",
     )
 
 
 def load_model_metadata(path: Path) -> ModelMetadata:
-    """Loads model metadata from JSON."""
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError(f"Expected top-level object in {path}, got {type(payload).__name__}")
-    return ModelMetadata.from_dict(payload)
-
-
-def _as_optional_float(value: Any) -> float | None:
-    """Converts a value to float or None."""
-    if value is None:
-        return None
-    return float(value)
-
-
-def _as_optional_str(value: Any) -> str | None:
-    """Converts a value to str or None."""
-    if value is None:
-        return None
-    return str(value)
+    """Load and validate model metadata directly from JSON using Pydantic."""
+    return ModelMetadata.model_validate_json(path.read_text(encoding="utf-8"))

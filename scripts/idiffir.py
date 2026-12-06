@@ -37,8 +37,14 @@ import matplotlib
 matplotlib.use('agg')
 import matplotlib
 matplotlib.use('agg')
+from pathlib import Path
+from argparse import ArgumentParser
+
+from pydantic import ValidationError
+
+from iDiffIR.config import EventType, IDiffIRRunConfig, MultipleTestMethod
+from iDiffIR.observability import configure_observability, emit_event, emit_exception, operation_span
 from iDiffIR.SpliceGrapher.formats.fasta import *
-from argparse import ArgumentParser, ArgumentTypeError
 from iDiffIR.SpliceGrapher.shared.utils      import *
 from iDiffIR.SpliceGrapher.formats.loader import loadGeneModels
 
@@ -118,9 +124,32 @@ def parseArgs():
 
 
     args = parser.parse_args()
-    if not validateArgs( args ):
-        raise Exception("Argument Errors: check arguments and usage!")
-    return args
+    try:
+        config = IDiffIRRunConfig(
+            genemodel=Path(args.genemodel),
+            factor1bamfiles=tuple(Path(p) for p in args.factor1bamfiles),
+            factor2bamfiles=tuple(Path(p) for p in args.factor2bamfiles),
+            outdir=Path(args.outdir),
+            factorlabels=(args.factorlabels[0], args.factorlabels[1]),
+            krange=(args.krange[0], args.krange[1]),
+            coverage=args.coverage,
+            dexp_thresh=args.dexpThresh,
+            procs=args.procs,
+            fdrlevel=args.fdrlevel,
+            mult_test=MultipleTestMethod(args.multTest),
+            event=EventType(args.event),
+            verbose=args.verbose,
+            noplot=args.noplot,
+            shrink_introns=args.shrink_introns,
+            graph_dirs=tuple(Path(p) for p in args.graphDirs) if args.graphDirs else None,
+            graph_dirs_only=(
+                tuple(Path(p) for p in args.graphDirsOnly) if args.graphDirsOnly else None
+            ),
+        )
+    except ValidationError as exc:
+        emit_exception("idiffir_invalid_arguments", exc)
+        raise ValueError(f"Argument Errors: {exc}") from exc
+    return config.to_namespace()
 
 def _validateBamfiles(bamfileList):
     """Check if bamfiles exist
@@ -358,68 +387,102 @@ def _dispatch(event):
         raise ValueError
 
 def getValidChromosomes(nspace):
-    """Find chromosomes that are covered in
-       each bamfile
-
-    """
-    f1Chroms = [ ]
+    """Find chromosomes that are covered in each bamfile."""
+    f1Chroms = []
     for path in nspace.factor1bamfiles:
-        bamfile = pysam.Samfile(path, 'rb')
-        f1Chroms.append(set([chrom.lower() for chrom in bamfile.references]))
-    f2Chroms = [ ]
+        with pysam.AlignmentFile(path, "rb") as bamfile:
+            f1Chroms.append({chrom.lower() for chrom in bamfile.references})
+    f2Chroms = []
     for path in nspace.factor2bamfiles:
-        bamfile = pysam.Samfile(path, 'rb')
-        f2Chroms.append(set([chrom.lower() for chrom in bamfile.references]))
-    f1Chroms = set.intersection( *f1Chroms )
-    f2Chroms = set.intersection( *f2Chroms )
-    return set.intersection(f1Chroms, f2Chroms)
+        with pysam.AlignmentFile(path, "rb") as bamfile:
+            f2Chroms.append({chrom.lower() for chrom in bamfile.references})
+    common_f1 = set.intersection(*f1Chroms) if f1Chroms else set()
+    common_f2 = set.intersection(*f2Chroms) if f2Chroms else set()
+    valid = set.intersection(common_f1, common_f2)
+    if not valid:
+        raise ValueError("No common reference chromosomes found across factor BAM files.")
+    return valid
 
 def getNormFactors(nspace):
-    f1Cnts = [ ]
+    f1Cnts = []
+    f2Cnts = []
     try:
         for path in nspace.factor1bamfiles:
-            bamfile = pysam.Samfile(path, 'rb')
-            f1Cnts.append(bamfile.mapped)
-        f2Cnts = [ ]
+            with pysam.AlignmentFile(path, "rb") as bamfile:
+                mapped = int(bamfile.mapped)
+                if mapped <= 0:
+                    raise ValueError(
+                        f"BAM file '{path}' contains zero mapped reads; "
+                        "cannot compute library normalization factors."
+                    )
+                f1Cnts.append(mapped)
         for path in nspace.factor2bamfiles:
-            bamfile = pysam.Samfile(path, 'rb')
-            f2Cnts.append(bamfile.mapped)
-        mVal = max(f1Cnts+f2Cnts)
-        f1LNorm = [mVal/float(x) for x in f1Cnts]
-        f2LNorm = [mVal/float(x) for x in f2Cnts]
-    except ValueError:
-        seps = '*'*41
-        sys.exit('%s\n Make sure bamfiles are indexed--exiting\n%s' %
-                 (seps,seps))
+            with pysam.AlignmentFile(path, "rb") as bamfile:
+                mapped = int(bamfile.mapped)
+                if mapped <= 0:
+                    raise ValueError(
+                        f"BAM file '{path}' contains zero mapped reads; "
+                        "cannot compute library normalization factors."
+                    )
+                f2Cnts.append(mapped)
+        mVal = max(f1Cnts + f2Cnts)
+        f1LNorm = [mVal / float(x) for x in f1Cnts]
+        f2LNorm = [mVal / float(x) for x in f2Cnts]
+    except ValueError as exc:
+        if "index" in str(exc).lower() or "could not retrieve" in str(exc).lower():
+            emit_exception("idiffir_unindexed_bam", exc)
+            seps = "*" * 41
+            sys.exit(f"{seps}\n Make sure bamfiles are indexed--exiting\n{seps}")
+        emit_exception("idiffir_invalid_bam_input", exc)
+        sys.exit(f"Invalid BAM input: {exc}")
     return f1LNorm, f2LNorm
 
 def main():
-    """Main program execution
+    """Main program execution."""
+    configure_observability()
+    try:
+        nspace = parseArgs()
+        with operation_span(
+            "idiffir_run",
+            event=nspace.event,
+            procs=nspace.procs,
+            mult_test=nspace.multTest,
+        ):
+            valid_chroms = getValidChromosomes(nspace)
+            f1_lnorm, f2_lnorm = getNormFactors(nspace)
+            if not makeOutputDir(nspace):
+                err = OSError(f"Could not create directory: {nspace.outdir}")
+                emit_exception("idiffir_output_dir_failed", err, outdir=nspace.outdir)
+                sys.exit(f"Could not create directory: {nspace.outdir}")
 
-    """
-    nspace = parseArgs()
-    valid_chroms = getValidChromosomes(nspace)
-    f1_lnorm, f2_lnorm = getNormFactors(nspace)
-    if not makeOutputDir(nspace):
-        sys.exit('Could not create directory: %s' % nspace.outdir)
-
-    writeStatus('Loading models', nspace.verbose)
-    gene_model = loadGeneModels(
-        nspace.genemodel,
-        verbose=nspace.verbose,
-        outdir=nspace.outdir,
-    )
-    writeStatus('Making reduced models', nspace.verbose)
-    gene_records = makeModels(
-        gene_model,
-        nspace.outdir,
-        verbose=nspace.verbose,
-        graphDirs=nspace.graphDirs,
-        graphDirsOnly=nspace.graphDirsOnly,
-        exonic=nspace.event == 'SE',
-        procs=nspace.procs,
-    )
-    _dispatch(nspace.event)(gene_records, gene_model, nspace, valid_chroms, f1_lnorm, f2_lnorm)
+            writeStatus("Loading models", nspace.verbose)
+            gene_model = loadGeneModels(
+                nspace.genemodel,
+                verbose=nspace.verbose,
+                outdir=nspace.outdir,
+            )
+            writeStatus("Making reduced models", nspace.verbose)
+            gene_records = makeModels(
+                gene_model,
+                nspace.outdir,
+                verbose=nspace.verbose,
+                graphDirs=nspace.graphDirs,
+                graphDirsOnly=nspace.graphDirsOnly,
+                exonic=nspace.event == "SE",
+                procs=nspace.procs,
+            )
+            _dispatch(nspace.event)(
+                gene_records, gene_model, nspace, valid_chroms, f1_lnorm, f2_lnorm
+            )
+            emit_event(
+                "idiffir_run_completed",
+                event=nspace.event,
+                gene_count=len(gene_records),
+                valid_chroms=len(valid_chroms),
+            )
+    except Exception as exc:
+        emit_exception("idiffir_run_failed", exc)
+        raise
 
 if __name__ == "__main__":
     main()
