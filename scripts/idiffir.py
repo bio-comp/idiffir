@@ -20,11 +20,12 @@ from pydantic import ValidationError
 from iDiffIR.annotation import (
     AnnotationCatalog,
     load_annotations,
+    reconcile_assembly_declaration,
     validate_reference_compatibility,
 )
 from iDiffIR.BamfileIO import BamPreflightSummary, validate_bam_inputs
 from iDiffIR.config import EventType, IDiffIRRunConfig, MultipleTestMethod
-from iDiffIR.genomespy import write_locus_genomespy_spec
+from iDiffIR.genomespy import export_genomespy_specs_batch
 from iDiffIR.IntronModel import ExonModel, IntronModel, makeModels
 from iDiffIR.observability import (
     configure_observability,
@@ -35,7 +36,6 @@ from iDiffIR.observability import (
 from iDiffIR.results import (
     fullTexTable,
     fullTexTableSE,
-    resolve_safe_output_path,
     summary,
     summarySE,
     write_result_artifacts,
@@ -224,31 +224,20 @@ def _export_specs_if_requested(
     outdir: Path,
     assembly: str,
 ) -> None:
-    spec_dir = outdir / "genomespy"
-    spec_dir.mkdir(parents=True, exist_ok=True)
-    tested_genes = [
-        gene
+    tested_gene_ids = [
+        gene.gid
         for gene in gene_records
         if gene.IRGTested or (isinstance(gene, ExonModel) and gene.SEGTested)
     ]
-    lower_counts: dict[str, int] = {}
-    for gene in tested_genes:
-        key = gene.gid.lower()
-        lower_counts[key] = lower_counts.get(key, 0) + 1
-    for gene in tested_genes:
-        out_path = resolve_safe_output_path(
-            spec_dir,
-            gene.gid,
-            suffix=".genomespy.json",
-            disambiguate=lower_counts[gene.gid.lower()] > 1,
-        )
-        write_locus_genomespy_spec(
-            manifest_path,
-            gene_id=gene.gid,
-            output_path=out_path,
-            expected_assembly=assembly,
-            verify_hashes=True,
-        )
+    if not tested_gene_ids:
+        return
+    export_genomespy_specs_batch(
+        manifest_path,
+        gene_ids=tested_gene_ids,
+        output_dir=outdir / "genomespy",
+        expected_assembly=assembly,
+        verify_hashes=True,
+    )
 
 
 def _run_analysis(
@@ -300,11 +289,15 @@ def _run_analysis(
         artifact_dir=config.outdir / "artifacts",
     )
     if config.export_genomespy_specs:
+        resolved_asm, _asm_src = reconcile_assembly_declaration(
+            caller_assembly=config.reference_assembly,
+            header_assembly=preflight.header_assembly,
+        )
         _export_specs_if_requested(
             manifest_path,
             gene_records,
             config.outdir,
-            config.reference_assembly,
+            resolved_asm,
         )
     return manifest_path
 
@@ -333,6 +326,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         ):
             try:
                 preflight = validate_bam_inputs(config.factor1bamfiles, config.factor2bamfiles)
+                reconcile_assembly_declaration(
+                    caller_assembly=config.reference_assembly,
+                    header_assembly=preflight.header_assembly,
+                )
             except ValueError as exc:
                 sys.exit(f"Invalid BAM input: {exc}")
 

@@ -20,9 +20,11 @@ import numpy.typing as npt
 import pysam
 
 from iDiffIR.annotation import (
+    ContigReferenceMetadata,
+    ReferenceIdentityEvidenceLevel,
     compute_file_sha256,
+    reconcile_contig_dictionaries,
     resolve_identifier,
-    validate_contig_maps_compatible,
 )
 from iDiffIR.observability import emit_event, emit_exception
 
@@ -146,6 +148,7 @@ class SampleBamPreflight:
     sha256: str
     mapped_reads: int
     contigs: dict[str, int]
+    contig_metadata: dict[str, ContigReferenceMetadata]
 
 
 @dataclass(frozen=True)
@@ -158,6 +161,9 @@ class BamPreflightSummary:
     factor1_samples: tuple[SampleBamPreflight, ...]
     factor2_samples: tuple[SampleBamPreflight, ...]
     contig_lengths: dict[str, int]
+    contig_metadata: dict[str, ContigReferenceMetadata]
+    identity_evidence: ReferenceIdentityEvidenceLevel
+    header_assembly: str | None
 
 
 def _decode_reference_name(name: str | bytes) -> str:
@@ -505,6 +511,41 @@ def collect_alignment_evidence(
     return depths, junctions_by_chrom
 
 
+def extract_alignment_contig_metadata(
+    stream: pysam.AlignmentFile,
+    *,
+    source_label: str,
+) -> dict[str, ContigReferenceMetadata]:
+    """Extract exact SAMv1 ``@SQ`` contig metadata (``SN``, ``LN``, ``M5``, ``AS``)."""
+    header_dict = stream.header.to_dict() if stream.header is not None else {}
+    sq_entries = header_dict.get("SQ", [])
+    metadata: dict[str, ContigReferenceMetadata] = {}
+    if sq_entries:
+        for entry in sq_entries:
+            ref_name = str(entry["SN"])
+            if ref_name in metadata:
+                raise ValueError(
+                    f"Duplicate contig '{ref_name}' in alignment header for '{source_label}'."
+                )
+            raw_m5 = entry.get("M5")
+            raw_as = entry.get("AS")
+            metadata[ref_name] = ContigReferenceMetadata(
+                length=int(entry["LN"]),
+                md5=str(raw_m5) if raw_m5 is not None else None,
+                assembly=str(raw_as) if raw_as is not None else None,
+            )
+        return metadata
+
+    for ref, length in zip(stream.references, stream.lengths, strict=True):
+        ref_name = str(ref)
+        if ref_name in metadata:
+            raise ValueError(
+                f"Duplicate contig '{ref_name}' in alignment header for '{source_label}'."
+            )
+        metadata[ref_name] = ContigReferenceMetadata(length=int(length))
+    return metadata
+
+
 def _inspect_single_bam(path: Path) -> SampleBamPreflight:
     with pysam.AlignmentFile(str(path), "rb") as bamfile:
         if not bamfile.has_index():
@@ -518,17 +559,14 @@ def _inspect_single_bam(path: Path) -> SampleBamPreflight:
             )
             emit_exception("idiffir_invalid_bam_input", err, bam_path=str(path))
             raise err
-        contigs: dict[str, int] = {}
-        for ref, length in zip(bamfile.references, bamfile.lengths, strict=True):
-            ref_name = str(ref)
-            if ref_name in contigs:
-                raise ValueError(f"Duplicate contig '{ref_name}' in BAM header for '{path}'.")
-            contigs[ref_name] = int(length)
+        contig_meta = extract_alignment_contig_metadata(bamfile, source_label=str(path))
+    contigs = {name: meta.length for name, meta in contig_meta.items()}
     return SampleBamPreflight(
         path=path,
         sha256=compute_file_sha256(path),
         mapped_reads=mapped,
         contigs=contigs,
+        contig_metadata=contig_meta,
     )
 
 
@@ -536,7 +574,7 @@ def validate_bam_inputs(
     factor1_bams: Sequence[Path],
     factor2_bams: Sequence[Path],
 ) -> BamPreflightSummary:
-    """Validate BAM indexes, mapped counts, and common contigs across both factors."""
+    """Validate BAM indexes, mapped counts, and reconciled reference identity across factors."""
     if not factor1_bams or not factor2_bams:
         raise ValueError("Both factor1 and factor2 must provide at least one BAM file.")
 
@@ -549,19 +587,13 @@ def validate_bam_inputs(
         raise ValueError("No common reference chromosomes found across factor BAM files.")
 
     all_samples = (*f1_samples, *f2_samples)
-    for idx, left in enumerate(all_samples):
-        for right in all_samples[idx + 1 :]:
-            validate_contig_maps_compatible(
-                left.contigs,
-                right.contigs,
-                left_label=str(left.path),
-                right_label=str(right.path),
-            )
-    contig_lengths: dict[str, int] = {
-        chrom: f1_samples[0].contigs[chrom] for chrom in sorted(valid_chroms)
-    }
+    reconciled_meta, identity_evidence, header_assembly = reconcile_contig_dictionaries(
+        [(str(sample.path), sample.contig_metadata) for sample in all_samples],
+        target_contigs=sorted(valid_chroms),
+    )
+    contig_lengths = {name: meta.length for name, meta in reconciled_meta.items()}
 
-    all_mapped = [sample.mapped_reads for sample in (*f1_samples, *f2_samples)]
+    all_mapped = [sample.mapped_reads for sample in all_samples]
     max_mapped = float(max(all_mapped))
     f1_norm = tuple(max_mapped / float(sample.mapped_reads) for sample in f1_samples)
     f2_norm = tuple(max_mapped / float(sample.mapped_reads) for sample in f2_samples)
@@ -573,4 +605,7 @@ def validate_bam_inputs(
         factor1_samples=f1_samples,
         factor2_samples=f2_samples,
         contig_lengths=contig_lengths,
+        contig_metadata=reconciled_meta,
+        identity_evidence=identity_evidence,
+        header_assembly=header_assembly,
     )

@@ -22,6 +22,7 @@ from iDiffIR.annotation import (
     load_annotations,
     validate_reference_compatibility,
 )
+from iDiffIR.BamfileIO import extract_alignment_contig_metadata
 
 
 class CigarOperation(IntEnum):
@@ -354,9 +355,10 @@ def build_splice_graph(
                         transcript_ids={transcript_id},
                     )
 
-    if alignment_path is not None and intron_by_key:
+    if alignment_path is not None:
         _apply_alignment_support(
             alignment_path=Path(alignment_path),
+            catalog=catalog,
             intron_by_key=intron_by_key,
             intron_to_edges=intron_to_edges,
             graph=graph,
@@ -397,17 +399,16 @@ def _apply_alignment_support(
         _alignment_mode(alignment_path),
     ) as alignment_stream:
         if catalog is not None and alignment_stream.references:
-            aln_contigs = {
-                str(ref): int(length)
-                for ref, length in zip(
-                    alignment_stream.references, alignment_stream.lengths, strict=True
-                )
-            }
+            aln_meta = extract_alignment_contig_metadata(
+                alignment_stream, source_label=str(alignment_path)
+            )
             validate_reference_compatibility(
                 catalog=catalog,
-                reference_contigs=aln_contigs,
+                reference_contigs={name: m.length for name, m in aln_meta.items()},
                 source_label=str(alignment_path),
             )
+        if not intron_by_key:
+            return
         for read in alignment_stream.fetch(until_eof=True):
             if read.is_unmapped or read.reference_id < 0:
                 continue

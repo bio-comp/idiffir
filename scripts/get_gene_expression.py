@@ -10,8 +10,8 @@ from pathlib import Path
 
 import numpy
 
-from iDiffIR.annotation import load_annotations
-from iDiffIR.BamfileIO import getDepthsFromBamfiles
+from iDiffIR.annotation import load_annotations, validate_reference_compatibility
+from iDiffIR.BamfileIO import getDepthsFromBamfiles, validate_bam_inputs
 from iDiffIR.IntronModel import makeModels
 
 
@@ -53,8 +53,16 @@ def compute_gene_expression_table(
         if not path.is_file():
             raise FileNotFoundError(f"Required input file not found: {path}")
 
+    if outfile.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink output file: '{outfile}'.")
+    preflight = validate_bam_inputs(factor1_bams, factor2_bams)
     outfile.parent.mkdir(parents=True, exist_ok=True)
     catalog = load_annotations(genemodel, outdir=outfile.parent)
+    validate_reference_compatibility(
+        catalog=catalog,
+        reference_contigs=preflight.contig_lengths,
+        source_label="BAM",
+    )
     gene_records = makeModels(catalog, None, verbose=verbose, exonic=False, procs=1)
 
     with outfile.open("w", encoding="utf-8") as handle:

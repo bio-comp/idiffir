@@ -4,15 +4,17 @@ Separates all nonvisual result generation from legacy plotting (deleted under
 IDIR-D-008). Produces both the historical text tables (``allIntrons.txt``,
 ``allSEs.txt``, ``allDIR*.txt``, ``dirTable*.tex``) and a versioned,
 provenance-bound result-artifact seam (``manifest.json`` + Polars Parquet
-tables) suitable for GenomeSpy and Evidiome consumption without duplicating
-scientific measurement or inference.
+tables) validated symmetrically at both write time and read time.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
+import os
 import platform
 import re
+import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -30,6 +32,7 @@ from iDiffIR.annotation import (
     CoordinateSystem,
     ReferenceIdentity,
     compute_file_sha256,
+    reconcile_assembly_declaration,
 )
 from iDiffIR.BamfileIO import BamPreflightSummary, getDepthsFromBamfiles
 from iDiffIR.config import EventType, IDiffIRRunConfig
@@ -74,6 +77,85 @@ def _validate_hex_sha256(value: str, *, field_name: str) -> str:
     return stripped
 
 
+def _ensure_safe_output_target(target: Path, *, base_dir: Path | None = None) -> Path:
+    """Validate that ``target`` is not a symlink and stays strictly inside ``base_dir``."""
+    if base_dir is not None:
+        if base_dir.is_symlink():
+            raise ValueError(f"Refusing to write inside symlink directory: '{base_dir}'.")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        resolved_base = base_dir.resolve()
+        # Walk intermediate path components between target and base_dir for symlinks.
+        current = target
+        while True:
+            if current.is_symlink():
+                raise ValueError(f"Refusing to write through symlink path: '{current}'.")
+            if current == base_dir or current.parent == current:
+                break
+            current = current.parent
+        parent_resolved = target.parent.resolve()
+        if not parent_resolved.is_relative_to(resolved_base):
+            raise ValueError(f"Refusing to write output outside '{resolved_base}': '{target}'.")
+    else:
+        if target.is_symlink():
+            raise ValueError(f"Refusing to write through symlink path: '{target}'.")
+        if target.parent.is_symlink():
+            raise ValueError(f"Refusing to write inside symlink directory: '{target.parent}'.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+    if target.exists() and not target.is_file():
+        raise ValueError(f"Refusing to overwrite non-regular destination: '{target}'.")
+    return target
+
+
+def safe_write_text(
+    target: Path,
+    content: str,
+    *,
+    base_dir: Path | None = None,
+) -> Path:
+    """Atomically write UTF-8 text without following symlinks or escaping ``base_dir``."""
+    checked = _ensure_safe_output_target(target, base_dir=base_dir)
+    checked.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = f".{checked.name}.{secrets.token_hex(6)}.tmp"
+    tmp_path = checked.parent / tmp_name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), flags, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+        if checked.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink destination: '{checked}'.")
+        os.replace(tmp_path, checked)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return checked
+
+
+def safe_write_parquet(
+    frame: pl.DataFrame,
+    target: Path,
+    *,
+    base_dir: Path | None = None,
+) -> Path:
+    """Atomically write a Polars Parquet file without following symlinks."""
+    checked = _ensure_safe_output_target(target, base_dir=base_dir)
+    checked.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = checked.parent / f".{checked.name}.{secrets.token_hex(6)}.tmp"
+    try:
+        frame.write_parquet(tmp_path)
+        if checked.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink destination: '{checked}'.")
+        os.replace(tmp_path, checked)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return checked
+
+
 def safe_artifact_filename(
     identifier: str,
     *,
@@ -101,14 +183,14 @@ def resolve_safe_output_path(
     suffix: str,
     disambiguate: bool = False,
 ) -> Path:
-    """Resolve a contained output path inside ``base_dir`` from an arbitrary identifier."""
+    """Resolve a contained, non-symlink output path inside ``base_dir`` from an identifier."""
+    if base_dir.is_symlink():
+        raise ValueError(f"Refusing to write inside symlink directory: '{base_dir}'.")
     base_dir.mkdir(parents=True, exist_ok=True)
     resolved_base = base_dir.resolve()
     filename = safe_artifact_filename(identifier, suffix=suffix, disambiguate=disambiguate)
     candidate = resolved_base / filename
-    if candidate.parent != resolved_base:
-        raise ValueError(f"Refusing to write artifact outside '{resolved_base}': {candidate}")
-    return candidate
+    return _ensure_safe_output_target(candidate, base_dir=resolved_base)
 
 
 def resolve_contained_artifact_path(artifact_dir: Path, filename: str) -> Path:
@@ -129,6 +211,8 @@ def resolve_contained_artifact_path(artifact_dir: Path, filename: str) -> Path:
         raise ValueError(
             f"Artifact filename '{filename}' must be a plain relative filename without traversal."
         )
+    if artifact_dir.is_symlink():
+        raise ValueError(f"Refusing symlink artifact directory: '{artifact_dir}'.")
     resolved_dir = artifact_dir.resolve()
     candidate = artifact_dir / filename
     if candidate.is_symlink():
@@ -198,6 +282,13 @@ class SampleProvenance(BaseModel):
     def _validate_bam_sha(cls, value: str) -> str:
         return _validate_hex_sha256(value, field_name="bam_sha256")
 
+    @field_validator("library_norm_factor")
+    @classmethod
+    def _validate_finite_norm(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("library_norm_factor must be finite.")
+        return value
+
 
 class PopulationSummary(BaseModel):
     """Complete candidate-event population counts across all assessment states."""
@@ -239,9 +330,17 @@ class RunParametersSnapshot(BaseModel):
     mult_test: str
     event: EventType
 
+    @model_validator(mode="after")
+    def _validate_params(self) -> RunParametersSnapshot:
+        if self.krange[0] > self.krange[1]:
+            raise ValueError(f"Invalid krange {self.krange}: kmin must be <= kmax.")
+        if not math.isfinite(self.fdrlevel) or not (0.0 < self.fdrlevel <= 1.0):
+            raise ValueError(f"fdrlevel must be finite in (0, 1], got {self.fdrlevel}.")
+        return self
+
 
 class ResultArtifactManifest(BaseModel):
-    """Versioned root manifest for iDiffIR's scientific result-artifact seam."""
+    """Versioned root manifest for iDiffIR's 1-based closed scientific result-artifact seam."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -252,7 +351,9 @@ class ResultArtifactManifest(BaseModel):
     python_version: str
     created_at_utc: str
     event_type: EventType
-    coordinate_system: CoordinateSystem = CoordinateSystem.ONE_BASED_CLOSED
+    coordinate_system: Literal[CoordinateSystem.ONE_BASED_CLOSED] = (
+        CoordinateSystem.ONE_BASED_CLOSED
+    )
     reference: ReferenceIdentity
     annotation_path: str = Field(min_length=1)
     annotation_sha256: str = Field(min_length=64, max_length=64)
@@ -272,6 +373,11 @@ class ResultArtifactManifest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_manifest_invariants(self) -> ResultArtifactManifest:
+        if self.reference.coordinate_system is not CoordinateSystem.ONE_BASED_CLOSED:
+            raise ValueError(
+                "Manifest reference.coordinate_system must be '1-based-closed', "
+                f"got '{self.reference.coordinate_system.value}'."
+            )
         if not self.samples:
             raise ValueError("Manifest must declare at least one sample.")
         sample_ids = [s.sample_id for s in self.samples]
@@ -283,6 +389,11 @@ class ResultArtifactManifest(BaseModel):
         if not self.reference.contigs:
             raise ValueError(
                 "Manifest reference.contigs must declare authoritative contig lengths."
+            )
+        if self.event_type != self.parameters.event:
+            raise ValueError(
+                f"Manifest event_type '{self.event_type.value}' conflicts with "
+                f"parameters.event '{self.parameters.event.value}'."
             )
         return self
 
@@ -526,9 +637,10 @@ def writeLists(summaryDict: IRSummaryTable, odir: str | Path) -> None:
         "downDIRs.txt": sorted(known["downirs"] | novel["downirs"]),
     }
     for filename, entries in files.items():
-        (out_dir / filename).write_text(
+        safe_write_text(
+            out_dir / filename,
             "".join(f"{entry}\n" for entry in entries),
-            encoding="utf-8",
+            base_dir=out_dir,
         )
 
 
@@ -564,7 +676,7 @@ def fullTexTable(summaryTable: IRSummaryTable, odir: str | Path) -> Path:
         _row("& Down", ("downgenes",)),
         _row("% Tot", ("downgenes", "upgenes")),
     ]
-    out_path.write_text("".join(lines), encoding="utf-8")
+    safe_write_text(out_path, "".join(lines), base_dir=Path(odir))
     return out_path
 
 
@@ -590,7 +702,7 @@ def fullTexTableSE(summaryTable: SESummaryTable, odir: str | Path) -> Path:
         _row("& Down", ("downirs",)),
         _row("& Tot", ("downirs", "upirs")),
     ]
-    out_path.write_text("".join(lines), encoding="utf-8")
+    safe_write_text(out_path, "".join(lines), base_dir=Path(odir))
     return out_path
 
 
@@ -635,8 +747,8 @@ def _build_ir_event_rows(
 
             if is_tested and gene.IRPvals[idx]:
                 best_idx = int(numpy.argmin(gene.IRPvals[idx]))
-                p_val = min(1.0, float(min(gene.IRPvals[idx])))
-                adj_p_val = min(1.0, float(min(gene.IRQvals[idx])))
+                p_val = float(min(gene.IRPvals[idx]))
+                adj_p_val = float(min(gene.IRQvals[idx]))
                 z_val = float(gene.IRZ[idx][best_idx])
                 stat_vec = gene.IRstat[idx]
                 stat_val = float(stat_vec[best_idx]) if stat_vec is not None else None
@@ -718,8 +830,8 @@ def _build_se_event_rows(
 
             if is_tested and gene.SEPvals[idx]:
                 best_idx = int(numpy.argmin(gene.SEPvals[idx]))
-                p_val = min(1.0, float(min(gene.SEPvals[idx])))
-                adj_p_val = min(1.0, float(min(gene.SEQvals[idx])))
+                p_val = float(min(gene.SEPvals[idx]))
+                adj_p_val = float(min(gene.SEQvals[idx]))
                 z_val = float(gene.SEZ[idx][best_idx])
                 stat_vec = gene.SEstat[idx]
                 stat_val = float(stat_vec[best_idx]) if stat_vec is not None else None
@@ -919,6 +1031,37 @@ _EVENTS_SCHEMA: dict[str, pl.DataType] = {
     "significant": pl.Boolean(),
 }
 
+_EVENTS_REQUIRED_NON_NULL: tuple[str, ...] = (
+    "event_id",
+    "gene_id",
+    "chrom",
+    "strand",
+    "event_type",
+    "event_start",
+    "event_end",
+    "known_retained",
+    "status",
+    "status_reason",
+    "significant",
+)
+
+_EVENTS_FLOAT_COLUMNS: tuple[str, ...] = (
+    "p_value",
+    "adj_p_value",
+    "z_score",
+    "log2_fold_change",
+    "mean_log2_expression",
+    "statistic",
+    "ira_ratio_f1",
+    "ira_ratio_f2",
+    "irr_ratio_f1",
+    "irr_ratio_f2",
+    "irr_ratio_diff",
+    "gene_std_error",
+    "gene_norm_f1",
+    "gene_norm_f2",
+)
+
 _EXONS_SCHEMA: dict[str, pl.DataType] = {
     "gene_id": pl.String(),
     "transcript_id": pl.String(),
@@ -952,13 +1095,17 @@ _JUNCTIONS_SCHEMA: dict[str, pl.DataType] = {
 }
 
 
+def _build_dataframe(rows: list[dict[str, object]], schema: dict[str, pl.DataType]) -> pl.DataFrame:
+    return pl.DataFrame(rows, schema=schema) if rows else pl.DataFrame(schema=schema)
+
+
 def _write_parquet_table(
-    rows: list[dict[str, object]],
-    schema: dict[str, pl.DataType],
+    frame: pl.DataFrame,
     target_path: Path,
+    *,
+    artifact_dir: Path,
 ) -> TableArtifactRef:
-    frame = pl.DataFrame(rows, schema=schema) if rows else pl.DataFrame(schema=schema)
-    frame.write_parquet(target_path)
+    safe_write_parquet(frame, target_path, base_dir=artifact_dir)
     return TableArtifactRef(
         filename=target_path.name,
         sha256=compute_file_sha256(target_path),
@@ -1012,7 +1159,13 @@ def write_result_artifacts(
     preflight: BamPreflightSummary,
     artifact_dir: Path,
 ) -> Path:
-    """Persist versioned Parquet tables and validated ``manifest.json``."""
+    """Persist versioned Parquet tables and validated ``manifest.json`` safely.
+
+    Validates the complete semantic contract before publishing ``manifest.json``
+    using the exact same validator enforced by :func:`load_result_bundle`.
+    """
+    if artifact_dir.is_symlink():
+        raise ValueError(f"Refusing to write artifacts into symlink directory: '{artifact_dir}'.")
     artifact_dir.mkdir(parents=True, exist_ok=True)
     a_vals = list(range(config.krange[0], config.krange[1] + 1))
     samples = _build_sample_provenance(config, preflight)
@@ -1028,10 +1181,23 @@ def write_result_artifacts(
         gene_records, config, preflight.valid_chroms, samples, preflight.contig_lengths
     )
 
-    events_ref = _write_parquet_table(event_rows, _EVENTS_SCHEMA, artifact_dir / "events.parquet")
-    exons_ref = _write_parquet_table(exon_rows, _EXONS_SCHEMA, artifact_dir / "exons.parquet")
-    cov_ref = _write_parquet_table(cov_rows, _COVERAGE_SCHEMA, artifact_dir / "coverage.parquet")
-    jct_ref = _write_parquet_table(jct_rows, _JUNCTIONS_SCHEMA, artifact_dir / "junctions.parquet")
+    events_df = _build_dataframe(event_rows, _EVENTS_SCHEMA)
+    exons_df = _build_dataframe(exon_rows, _EXONS_SCHEMA)
+    cov_df = _build_dataframe(cov_rows, _COVERAGE_SCHEMA)
+    jct_df = _build_dataframe(jct_rows, _JUNCTIONS_SCHEMA)
+
+    events_ref = _write_parquet_table(
+        events_df, artifact_dir / "events.parquet", artifact_dir=artifact_dir
+    )
+    exons_ref = _write_parquet_table(
+        exons_df, artifact_dir / "exons.parquet", artifact_dir=artifact_dir
+    )
+    cov_ref = _write_parquet_table(
+        cov_df, artifact_dir / "coverage.parquet", artifact_dir=artifact_dir
+    )
+    jct_ref = _write_parquet_table(
+        jct_df, artifact_dir / "junctions.parquet", artifact_dir=artifact_dir
+    )
 
     tested_count = sum(1 for row in event_rows if row["status"] == EventStatus.TESTED.value)
     untested_count = sum(1 for row in event_rows if row["status"] == EventStatus.UNTESTED.value)
@@ -1040,8 +1206,11 @@ def write_result_artifacts(
     )
     sig_count = sum(1 for row in event_rows if bool(row["significant"]))
 
-    # Authoritative reference lengths come ONLY from BAM headers, never annotation extents.
-    # Sequence SHA-256 remains None when no reference FASTA was provided.
+    resolved_assembly, assembly_source = reconcile_assembly_declaration(
+        caller_assembly=config.reference_assembly,
+        header_assembly=preflight.header_assembly,
+    )
+
     manifest = ResultArtifactManifest(
         idiffir_version=iDiffIR.__version__,
         python_version=platform.python_version(),
@@ -1049,9 +1218,12 @@ def write_result_artifacts(
         event_type=config.event,
         coordinate_system=CoordinateSystem.ONE_BASED_CLOSED,
         reference=ReferenceIdentity(
-            assembly=config.reference_assembly,
+            assembly=resolved_assembly,
+            assembly_source=assembly_source,
             contigs=dict(sorted(preflight.contig_lengths.items())),
+            contig_metadata=dict(sorted(preflight.contig_metadata.items())),
             contig_length_source="bam_header",
+            identity_evidence=preflight.identity_evidence,
             sequence_source_path=None,
             sequence_sha256=None,
         ),
@@ -1081,8 +1253,13 @@ def write_result_artifacts(
         coverage_table=cov_ref,
         junctions_table=jct_ref,
     )
+    _validate_bundle_semantics(manifest, events_df, exons_df, cov_df, jct_df)
     manifest_path = artifact_dir / "manifest.json"
-    manifest_path.write_text(manifest.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    safe_write_text(
+        manifest_path,
+        manifest.model_dump_json(indent=2) + "\n",
+        base_dir=artifact_dir,
+    )
     return manifest_path
 
 
@@ -1124,6 +1301,19 @@ def _load_and_check_table(
     return frame
 
 
+def _assert_non_null_columns(
+    frame: pl.DataFrame,
+    columns: Sequence[str],
+    *,
+    table_label: str,
+) -> None:
+    if frame.height == 0:
+        return
+    for col in columns:
+        if frame[col].null_count() > 0:
+            raise ValueError(f"Null value(s) found in required column {table_label}.{col}.")
+
+
 def _validate_interval_rows(
     frame: pl.DataFrame,
     *,
@@ -1162,6 +1352,7 @@ def _validate_exons_table(
     contigs: dict[str, int],
     exons_df: pl.DataFrame,
 ) -> dict[str, str]:
+    _assert_non_null_columns(exons_df, list(_EXONS_SCHEMA.keys()), table_label="exons")
     _validate_interval_rows(
         exons_df,
         table_label="exons",
@@ -1174,6 +1365,9 @@ def _validate_exons_table(
         unique_exons = exons_df.select(["gene_id", "transcript_id", "exon_index"]).n_unique()
         if unique_exons != exons_df.height:
             raise ValueError("Duplicate (gene_id, transcript_id, exon_index) key in exons table.")
+        min_idx = exons_df["exon_index"].min()
+        if min_idx is None or int(min_idx) < 1:  # type: ignore[arg-type]
+            raise ValueError("exons.exon_index must be >= 1.")
         bad_exon_strands = set(exons_df["strand"].to_list()) - _VALID_STRANDS
         if bad_exon_strands:
             raise ValueError(f"Invalid strand values in exons table: {sorted(bad_exon_strands)}.")
@@ -1188,6 +1382,43 @@ def _validate_exons_table(
     return gene_chrom_map
 
 
+def _validate_event_numeric_domains(
+    manifest: ResultArtifactManifest,
+    events_df: pl.DataFrame,
+) -> None:
+    if events_df.height == 0:
+        return
+    for col in _EVENTS_FLOAT_COLUMNS:
+        series = events_df[col].drop_nulls()
+        if series.len() == 0:
+            continue
+        if bool(series.is_nan().any()) or bool(series.is_infinite().any()):
+            raise ValueError(f"Non-finite (NaN/inf) value found in events.{col}.")
+
+    for prob_col in ("p_value", "adj_p_value"):
+        series = events_df[prob_col].drop_nulls()
+        if series.len() == 0:
+            continue
+        min_v = float(series.min())  # type: ignore[arg-type]
+        max_v = float(series.max())  # type: ignore[arg-type]
+        if min_v < 0.0 or max_v > 1.0:
+            raise ValueError(
+                f"Probability column events.{prob_col} out of [0.0, 1.0] domain: "
+                f"observed range [{min_v}, {max_v}]."
+            )
+
+    kmin, kmax = manifest.parameters.krange
+    a_series = events_df["best_pseudocount_a"].drop_nulls()
+    if a_series.len() > 0:
+        min_a = int(a_series.min())  # type: ignore[arg-type]
+        max_a = int(a_series.max())  # type: ignore[arg-type]
+        if min_a < kmin or max_a > kmax:
+            raise ValueError(
+                f"events.best_pseudocount_a [{min_a}, {max_a}] outside declared krange "
+                f"[{kmin}, {kmax}]."
+            )
+
+
 def _validate_exons_and_events(
     manifest: ResultArtifactManifest,
     exons_df: pl.DataFrame,
@@ -1195,6 +1426,7 @@ def _validate_exons_and_events(
 ) -> dict[str, str]:
     contigs = manifest.reference.contigs
     gene_chrom_map = _validate_exons_table(contigs, exons_df)
+    _assert_non_null_columns(events_df, _EVENTS_REQUIRED_NON_NULL, table_label="events")
     _validate_interval_rows(
         events_df,
         table_label="events",
@@ -1206,21 +1438,33 @@ def _validate_exons_and_events(
     if events_df.height == 0:
         return gene_chrom_map
 
-    if events_df["event_id"].null_count() > 0:
-        raise ValueError("Null event_id found in events table.")
     if events_df["event_id"].n_unique() != events_df.height:
         raise ValueError("Duplicate event_id keys found in events table.")
     bad_event_strands = set(events_df["strand"].to_list()) - _VALID_STRANDS
     if bad_event_strands:
         raise ValueError(f"Invalid strand values in events table: {sorted(bad_event_strands)}.")
-    for g_id, chrom, status in events_df.select(["gene_id", "chrom", "status"]).iter_rows():
-        g_s, c_s = str(g_id), str(chrom)
+
+    expected_etype = manifest.event_type.value
+    for ev_id, g_id, chrom, etype, status in events_df.select(
+        ["event_id", "gene_id", "chrom", "event_type", "status"]
+    ).iter_rows():
+        ev_s, g_s, c_s, et_s = str(ev_id), str(g_id), str(chrom), str(etype)
+        if not ev_s.strip() or not ev_s.startswith(f"{g_s}:{et_s}:"):
+            raise ValueError(
+                f"Malformed event_id '{ev_s}' for gene '{g_s}' and event_type '{et_s}'."
+            )
+        if et_s != expected_etype:
+            raise ValueError(
+                f"Event '{ev_s}' has event_type '{et_s}', expected '{expected_etype}'."
+            )
         if g_s not in gene_chrom_map or gene_chrom_map[g_s] != c_s:
             raise ValueError(f"Event gene reference ({g_s}, {c_s}) does not match exons table.")
         if c_s not in contigs and str(status) == EventStatus.TESTED.value:
             raise ValueError(
                 f"Tested event for gene '{g_s}' references contig '{c_s}' missing from reference."
             )
+
+    _validate_event_numeric_domains(manifest, events_df)
     return gene_chrom_map
 
 
@@ -1230,15 +1474,35 @@ def _validate_population_consistency(
 ) -> None:
     valid_statuses = {status.value for status in EventStatus}
     tested = untested = unassessable = significant = 0
-    for row in events_df.select(["status", "significant", "p_value", "adj_p_value"]).iter_rows():
-        status_raw, sig_val, p_val, adj_val = row
+    fdr_level = manifest.parameters.fdrlevel
+    cols = [
+        "event_id",
+        "status",
+        "significant",
+        "p_value",
+        "adj_p_value",
+        "z_score",
+        "log2_fold_change",
+        "mean_log2_expression",
+        "best_pseudocount_a",
+    ]
+    for row in events_df.select(cols).iter_rows():
+        ev_id, status_raw, sig_val, p_val, adj_val, z_val, fc_val, exp_val, best_a = row
         status_s = str(status_raw)
         if status_s not in valid_statuses:
             raise ValueError(f"Invalid event status '{status_s}' in events table.")
         if status_s == EventStatus.TESTED.value:
             tested += 1
-            if p_val is None or adj_val is None:
-                raise ValueError("Tested event row has null p_value or adj_p_value.")
+            if any(v is None for v in (p_val, adj_val, z_val, fc_val, exp_val, best_a)):
+                raise ValueError(
+                    f"Tested event '{ev_id}' is missing required statistical measurements."
+                )
+            expected_sig = float(adj_val) < fdr_level
+            if bool(sig_val) != expected_sig:
+                raise ValueError(
+                    f"Tested event '{ev_id}' significant={bool(sig_val)} contradicts "
+                    f"adj_p_value={adj_val} < fdrlevel={fdr_level}."
+                )
         elif status_s == EventStatus.UNTESTED.value:
             untested += 1
             if bool(sig_val):
@@ -1288,12 +1552,36 @@ def _validate_sample_foreign_keys(
             raise ValueError(f"{table_label} gene reference ({g_id}, {chrom}) missing from exons.")
 
 
+def _validate_coverage_intervals(coverage_df: pl.DataFrame) -> None:
+    if coverage_df.height == 0:
+        return
+    key_cols = ["gene_id", "chrom", "sample_id", "pos_start", "pos_end"]
+    if coverage_df.select(key_cols).n_unique() != coverage_df.height:
+        raise ValueError("Duplicate coverage interval keys found in coverage table.")
+    ordered = coverage_df.select(key_cols).sort(key_cols)
+    prev_group: tuple[str, str, str] | None = None
+    prev_end = -1
+    for g_id, chrom, s_id, pos_start, pos_end in ordered.iter_rows():
+        group = (str(g_id), str(chrom), str(s_id))
+        s_i = int(pos_start)
+        e_i = int(pos_end)
+        if group == prev_group and s_i <= prev_end:
+            raise ValueError(
+                f"Overlapping coverage intervals for {group}: previous end {prev_end} "
+                f">= next start {s_i}."
+            )
+        prev_group = group
+        prev_end = e_i
+
+
 def _validate_sample_tables(
     manifest: ResultArtifactManifest,
     coverage_df: pl.DataFrame,
     junctions_df: pl.DataFrame,
     gene_chrom_map: dict[str, str],
 ) -> None:
+    _assert_non_null_columns(coverage_df, list(_COVERAGE_SCHEMA.keys()), table_label="coverage")
+    _assert_non_null_columns(junctions_df, list(_JUNCTIONS_SCHEMA.keys()), table_label="junctions")
     contigs = manifest.reference.contigs
     _validate_interval_rows(
         coverage_df,
@@ -1311,6 +1599,14 @@ def _validate_sample_tables(
         contigs=contigs,
         require_in_reference=True,
     )
+    _validate_coverage_intervals(coverage_df)
+    if junctions_df.height > 0:
+        jct_keys = ["gene_id", "chrom", "sample_id", "junction_start", "junction_end"]
+        if junctions_df.select(jct_keys).n_unique() != junctions_df.height:
+            raise ValueError(
+                "Duplicate junction evidence keys (gene_id, chrom, sample_id, "
+                "junction_start, junction_end) found in junctions table."
+            )
     sample_lookup = {s.sample_id: (s.condition_id, s.condition_label) for s in manifest.samples}
     _validate_sample_foreign_keys(
         coverage_df,
@@ -1330,15 +1626,29 @@ def _validate_sample_tables(
     )
 
 
+def _validate_bundle_semantics(
+    manifest: ResultArtifactManifest,
+    events_df: pl.DataFrame,
+    exons_df: pl.DataFrame,
+    coverage_df: pl.DataFrame,
+    junctions_df: pl.DataFrame,
+) -> None:
+    """Enforce the complete versioned scientific artifact contract on writer and reader paths."""
+    gene_chrom_map = _validate_exons_and_events(manifest, exons_df, events_df)
+    _validate_population_consistency(manifest, events_df)
+    _validate_sample_tables(manifest, coverage_df, junctions_df, gene_chrom_map)
+
+
 def load_result_bundle(
     manifest_path: Path | str,
     *,
     verify_hashes: bool = True,
 ) -> LoadedResultBundle:
-    """Load and rigorously validate a result-artifact bundle (containment + integrity).
+    """Load and rigorously validate a result-artifact bundle (containment + semantics).
 
     Disabling ``verify_hashes`` skips only SHA-256 verification; path containment,
-    row-count agreement, schema checks, coordinate invariants, unique keys,
+    row-count agreement, schema checks, non-null requirements, probability and
+    finiteness domains, coordinate invariants, unique keys, interval consistency,
     cross-table referential integrity, and population consistency are ALWAYS enforced.
     """
     resolved = Path(manifest_path)
@@ -1379,9 +1689,7 @@ def load_result_bundle(
         verify_hashes=verify_hashes,
     )
 
-    gene_chrom_map = _validate_exons_and_events(manifest, exons_df, events_df)
-    _validate_population_consistency(manifest, events_df)
-    _validate_sample_tables(manifest, coverage_df, junctions_df, gene_chrom_map)
+    _validate_bundle_semantics(manifest, events_df, exons_df, coverage_df, junctions_df)
 
     return LoadedResultBundle(
         manifest=manifest,

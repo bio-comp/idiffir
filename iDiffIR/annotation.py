@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -24,7 +24,7 @@ from typing import Literal
 
 import gffutils
 import pysam
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _GENE_FEATURE_TYPES = frozenset({"gene", "pseudogene", "ncrna_gene", "transposable_element_gene"})
 _TRANSCRIPT_FEATURE_TYPES = frozenset(
@@ -46,6 +46,12 @@ _CDS_FEATURE_TYPES = frozenset({"cds"})
 
 _COMPLEMENT_TABLE = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 ContigLengthSource = Literal["bam_header", "fasta_index", "explicit", "unknown"]
+ReferenceIdentityEvidenceLevel = Literal[
+    "sequence_verified",
+    "name_length_compatible",
+    "unresolved",
+]
+AssemblySource = Literal["bam_header", "fasta_index", "caller_declared", "unresolved"]
 UNRESOLVED_ASSEMBLIES = frozenset({"", "unspecified", "unknown"})
 
 
@@ -93,20 +99,62 @@ def resolve_identifier(
     raise KeyError(f"{kind.capitalize()} '{requested}' not found.")
 
 
+def _validate_hex_md5(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip().lower()
+    if len(stripped) != 32 or any(ch not in "0123456789abcdef" for ch in stripped):
+        raise ValueError(f"Reference M5 digest must be a 32-char hex MD5, got {value!r}.")
+    return stripped
+
+
+class ContigReferenceMetadata(BaseModel):
+    """Per-contig reference evidence from SAM/BAM ``@SQ`` headers or indexed FASTA."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    length: int = Field(ge=1)
+    md5: str | None = None
+    assembly: str | None = None
+
+    @field_validator("length", mode="before")
+    @classmethod
+    def _validate_length(cls, value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"Contig length must be a positive integer, got {value!r}.")
+        return value
+
+    @field_validator("md5")
+    @classmethod
+    def _validate_md5(cls, value: str | None) -> str | None:
+        return _validate_hex_md5(value)
+
+    @field_validator("assembly")
+    @classmethod
+    def _validate_as(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+
 class ReferenceIdentity(BaseModel):
     """Validated reference assembly and authoritative sequence-contig identity.
 
-    Separates true reference sequence lengths (from BAM headers or FASTA
-    indexes) and sequence hashes from annotation coordinate extents and
-    annotation file hashes.
+    Separates true reference sequence lengths, optional per-contig SAM ``@SQ``
+    ``M5``/``AS`` evidence, and explicit ``identity_evidence`` /
+    ``assembly_source`` provenance from annotation extents and caller labels.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     assembly: str = Field(default="unknown", min_length=1)
+    assembly_source: AssemblySource = "unresolved"
     coordinate_system: CoordinateSystem = CoordinateSystem.ONE_BASED_CLOSED
     contigs: dict[str, int] = Field(default_factory=dict)
+    contig_metadata: dict[str, ContigReferenceMetadata] = Field(default_factory=dict)
     contig_length_source: ContigLengthSource = "unknown"
+    identity_evidence: ReferenceIdentityEvidenceLevel = "unresolved"
     sequence_source_path: str | None = None
     sequence_sha256: str | None = None
 
@@ -139,6 +187,41 @@ class ReferenceIdentity(BaseModel):
         if len(stripped) != 64 or any(ch not in "0123456789abcdef" for ch in stripped):
             raise ValueError("sequence_sha256 must be a 64-character lowercase hex digest.")
         return stripped
+
+    @model_validator(mode="after")
+    def _validate_evidence_consistency(self) -> ReferenceIdentity:
+        for name, meta in self.contig_metadata.items():
+            if name not in self.contigs:
+                raise ValueError(
+                    f"contig_metadata entry '{name}' is absent from reference.contigs."
+                )
+            if self.contigs[name] != meta.length:
+                raise ValueError(
+                    f"Contig '{name}' length mismatch between contigs ({self.contigs[name]}) "
+                    f"and contig_metadata ({meta.length})."
+                )
+            if (
+                meta.assembly is not None
+                and self.is_assembly_resolved
+                and meta.assembly != self.assembly
+            ):
+                raise ValueError(
+                    f"Contig '{name}' header assembly '{meta.assembly}' contradicts "
+                    f"declared reference assembly '{self.assembly}'."
+                )
+        if self.identity_evidence == "sequence_verified":
+            if not self.contigs:
+                raise ValueError("Cannot declare sequence_verified identity with no contigs.")
+            all_md5 = all(
+                name in self.contig_metadata and self.contig_metadata[name].md5 is not None
+                for name in self.contigs
+            )
+            if not all_md5 and self.sequence_sha256 is None:
+                raise ValueError(
+                    "identity_evidence='sequence_verified' requires per-contig M5 digests "
+                    "for every contig or an explicit sequence_sha256."
+                )
+        return self
 
     @property
     def is_assembly_resolved(self) -> bool:
@@ -410,6 +493,121 @@ def validate_contig_maps_compatible(
             )
 
 
+def _check_contig_pair_compatible(
+    contig: str,
+    left: ContigReferenceMetadata,
+    right: ContigReferenceMetadata,
+    *,
+    left_label: str,
+    right_label: str,
+) -> None:
+    if left.length != right.length:
+        raise ValueError(
+            f"Incompatible reference length for contig '{contig}': "
+            f"{left_label} reports {left.length}, {right_label} reports {right.length}."
+        )
+    if left.md5 is not None and right.md5 is not None and left.md5 != right.md5:
+        raise ValueError(
+            f"Conflicting reference sequence M5 checksum for contig '{contig}': "
+            f"{left_label} reports '{left.md5}', {right_label} reports '{right.md5}'."
+        )
+    if left.assembly is not None and right.assembly is not None and left.assembly != right.assembly:
+        raise ValueError(
+            f"Conflicting reference assembly AS identifier for contig '{contig}': "
+            f"{left_label} reports '{left.assembly}', {right_label} reports '{right.assembly}'."
+        )
+
+
+def reconcile_contig_dictionaries(
+    sources: Sequence[tuple[str, Mapping[str, ContigReferenceMetadata]]],
+    *,
+    target_contigs: Iterable[str] | None = None,
+) -> tuple[dict[str, ContigReferenceMetadata], ReferenceIdentityEvidenceLevel, str | None]:
+    """Reconcile SAM/BAM/FASTA contig dictionaries preserving ``LN``, ``M5``, and ``AS``.
+
+    Rejects conflicting lengths, conflicting ``M5`` sequence digests, and
+    conflicting ``AS`` assembly identifiers across sources without fabricating
+    missing optional fields or treating omitted ``M5``/``AS`` as incompatibility.
+    """
+    if not sources:
+        return {}, "unresolved", None
+
+    for idx, (left_label, left_map) in enumerate(sources):
+        for right_label, right_map in sources[idx + 1 :]:
+            for contig in sorted(set(left_map) & set(right_map)):
+                _check_contig_pair_compatible(
+                    contig,
+                    left_map[contig],
+                    right_map[contig],
+                    left_label=left_label,
+                    right_label=right_label,
+                )
+
+    if target_contigs is not None:
+        selected = sorted(dict.fromkeys(target_contigs))
+    else:
+        common = set.intersection(*(set(m.keys()) for _, m in sources))
+        selected = sorted(common)
+
+    if not selected:
+        return {}, "unresolved", None
+
+    reconciled: dict[str, ContigReferenceMetadata] = {}
+    observed_assemblies: set[str] = set()
+    all_sources_md5_verified = True
+
+    for contig in selected:
+        entries = [m[contig] for _, m in sources if contig in m]
+        if not entries:
+            continue
+        length = entries[0].length
+        md5s = [e.md5 for e in entries if e.md5 is not None]
+        assemblies = [e.assembly for e in entries if e.assembly is not None]
+        if len(md5s) != len(entries):
+            all_sources_md5_verified = False
+        chosen_md5 = md5s[0] if md5s else None
+        chosen_as = assemblies[0] if assemblies else None
+        if chosen_as is not None:
+            observed_assemblies.add(chosen_as)
+        reconciled[contig] = ContigReferenceMetadata(
+            length=length,
+            md5=chosen_md5,
+            assembly=chosen_as,
+        )
+
+    if len(observed_assemblies) > 1:
+        raise ValueError(
+            "Conflicting reference assembly AS identifiers across reconciled contigs: "
+            f"{sorted(observed_assemblies)}."
+        )
+
+    header_assembly = next(iter(observed_assemblies)) if observed_assemblies else None
+    evidence: ReferenceIdentityEvidenceLevel = (
+        "sequence_verified" if all_sources_md5_verified else "name_length_compatible"
+    )
+    return reconciled, evidence, header_assembly
+
+
+def reconcile_assembly_declaration(
+    *,
+    caller_assembly: str,
+    header_assembly: str | None,
+) -> tuple[str, AssemblySource]:
+    """Reconcile caller ``--assembly`` with BAM header ``@SQ AS`` without misrepresenting proof."""
+    caller_clean = caller_assembly.strip()
+    caller_resolved = caller_clean.lower() not in UNRESOLVED_ASSEMBLIES
+    if header_assembly is not None:
+        if caller_resolved and caller_clean != header_assembly:
+            raise ValueError(
+                f"Conflicting reference assembly identifier: BAM header declares "
+                f"'{header_assembly}', but caller requested '{caller_clean}'."
+            )
+        return header_assembly, "bam_header"
+    if caller_resolved:
+        return caller_clean, "caller_declared"
+    return "unknown", "unresolved"
+
+
 def validate_reference_compatibility(
     *,
     catalog: AnnotationCatalog,
@@ -477,7 +675,12 @@ def _first_attr(feature: gffutils.Feature, keys: tuple[str, ...]) -> str | None:
 
 
 def _extract_parent_ids(feature: gffutils.Feature, *, context: str) -> tuple[str, ...] | None:
-    """Extract all ordered, deduplicated GFF3 Parent IDs; reject empty/blank tokens."""
+    """Extract all ordered, deduplicated GFF3 Parent IDs from gffutils' decoded list.
+
+    ``gffutils`` already splits on unescaped GFF3 commas and percent-decodes
+    individual values (so ``Parent=T%2C1,T2`` arrives as ``['T,1', 'T2']``).
+    Splitting again on ``','`` would corrupt escaped identifiers.
+    """
     if "Parent" not in feature.attributes:
         return None
     raw_values = feature.attributes.get("Parent")
@@ -486,13 +689,12 @@ def _extract_parent_ids(feature: gffutils.Feature, *, context: str) -> tuple[str
     parsed: list[str] = []
     seen: set[str] = set()
     for raw_item in raw_values:
-        for part in str(raw_item).split(","):
-            token = part.strip()
-            if not token:
-                raise ValueError(f"Malformed empty Parent entry on {context}.")
-            if token not in seen:
-                seen.add(token)
-                parsed.append(token)
+        token = str(raw_item).strip()
+        if not token:
+            raise ValueError(f"Malformed empty Parent entry on {context}.")
+        if token not in seen:
+            seen.add(token)
+            parsed.append(token)
     if not parsed:
         raise ValueError(f"Empty Parent attribute on {context}.")
     return tuple(parsed)
@@ -996,8 +1198,12 @@ def _iter_transcript_introns(gene: Gene) -> Iterator[tuple[str, int, Intron]]:
 def write_intron_cache(catalog: AnnotationCatalog, outdir: Path) -> Path:
     """Write deterministic 0-based half-open BED intron cache under ``outdir/.idiffir_cache``."""
     cache_dir = outdir / ".idiffir_cache"
+    if cache_dir.is_symlink():
+        raise ValueError(f"Refusing to write intron cache through symlink directory: '{cache_dir}'")
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / "idiffir_introns.bed"
+    if cache_path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink intron cache file: '{cache_path}'")
     lines: list[str] = []
     for gene in catalog.all_genes():
         for transcript_id, index, intron in _iter_transcript_introns(gene):
@@ -1162,12 +1368,39 @@ class ReferenceSequenceStore:
             allow_case_alias=allow_case_alias,
         )
 
+    def contig_md5(self, chrom: str) -> str:
+        """Compute SAMv1 Section 1.3.2 uppercase-sequence MD5 (``@SQ M5``) for ``chrom``."""
+        if chrom not in self._contigs:
+            raise KeyError(f"Contig '{chrom}' not found in FASTA '{self._path}'.")
+        seq = str(self._fasta.fetch(chrom))
+        normalized = "".join(seq.split()).upper().encode("ascii")
+        return hashlib.md5(normalized).hexdigest()
+
+    def contig_metadata(self) -> dict[str, ContigReferenceMetadata]:
+        """Return per-contig length and SAMv1 ``M5`` metadata for every FASTA contig."""
+        asm = None if self._assembly.lower() in UNRESOLVED_ASSEMBLIES else self._assembly
+        return {
+            name: ContigReferenceMetadata(
+                length=length,
+                md5=self.contig_md5(name),
+                assembly=asm,
+            )
+            for name, length in sorted(self._contigs.items())
+        }
+
     def reference_identity(self) -> ReferenceIdentity:
-        """Return validated ``ReferenceIdentity`` from the indexed FASTA contigs and SHA-256."""
+        """Return validated sequence-verified ``ReferenceIdentity`` from the indexed FASTA."""
+        meta = self.contig_metadata()
+        asm_source: AssemblySource = (
+            "unresolved" if self._assembly.lower() in UNRESOLVED_ASSEMBLIES else "caller_declared"
+        )
         return ReferenceIdentity(
             assembly=self._assembly,
+            assembly_source=asm_source,
             contigs=dict(sorted(self._contigs.items())),
+            contig_metadata=meta,
             contig_length_source="fasta_index",
+            identity_evidence="sequence_verified",
             sequence_source_path=str(self._path),
             sequence_sha256=compute_file_sha256(self._path),
         )

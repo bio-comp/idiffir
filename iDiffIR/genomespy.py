@@ -1,7 +1,7 @@
 """GenomeSpy 1.3.0 declarative specification builder over iDiffIR result artifacts.
 
 Generates synchronized multi-track GenomeSpy JSON specifications directly from
-versioned, integrity-verified iDiffIR result artifacts (``manifest.json`` +
+versioned, semantically validated iDiffIR result artifacts (``manifest.json`` +
 Parquet tables) without any legacy plotting backend (Matplotlib/Seaborn/Plotly)
 or Evidiome runtime dependency.
 
@@ -12,19 +12,27 @@ Coordinate & identity contracts:
 - Reference contig lengths are emitted verbatim from authoritative
   ``manifest.reference.contigs``; missing contigs, out-of-range loci, and
   unresolved assembly identities fail closed.
-- Immutable ``sample_id`` and ``condition_id`` govern track identity and visual
-  grouping so colliding display labels never create ambiguity.
+- Export metadata preserves ``identity_evidence``, ``assembly_source``, and
+  explicit historical-estimator limitations.
+- Generated specification writes refuse symlinks and path escapes atomically.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import polars as pl
 
 from iDiffIR.annotation import compute_file_sha256
-from iDiffIR.results import ResultArtifactManifest, load_result_bundle
+from iDiffIR.results import (
+    LoadedResultBundle,
+    ResultArtifactManifest,
+    load_result_bundle,
+    resolve_safe_output_path,
+    safe_write_text,
+)
 
 GENOMESPY_SCHEMA_VERSION = "1.3.0"
 
@@ -248,16 +256,14 @@ def _junctions_track(junctions_df: pl.DataFrame, *, gene_id: str) -> dict[str, o
     }
 
 
-def build_locus_genomespy_spec(
-    manifest_path: Path | str,
+def build_locus_genomespy_spec_from_bundle(
+    bundle: LoadedResultBundle,
     *,
+    manifest_sha256: str,
     gene_id: str,
     expected_assembly: str | None = None,
-    verify_hashes: bool = True,
 ) -> dict[str, object]:
-    """Build a GenomeSpy 1.3.0 multi-track visualization spec for one gene locus."""
-    resolved_manifest = Path(manifest_path)
-    bundle = load_result_bundle(resolved_manifest, verify_hashes=verify_hashes)
+    """Build a GenomeSpy 1.3.0 spec for ``gene_id`` from a pre-validated result bundle."""
     manifest = bundle.manifest
 
     if not manifest.reference.is_assembly_resolved:
@@ -296,20 +302,25 @@ def build_locus_genomespy_spec(
             f"exceeds authoritative reference contig length {contig_length}."
         )
 
-    # Preserve authoritative reference contig lengths verbatim — never inflate or fabricate.
     contigs = [
         {"name": contig_name, "size": int(contig_len)}
         for contig_name, contig_len in sorted(manifest.reference.contigs.items())
     ]
 
     assembly_name = manifest.reference.assembly
-    manifest_sha = compute_file_sha256(resolved_manifest)
+    limitation_note = (
+        f"historical_limitations={len(manifest.estimator_limitations)}"
+        f"(mult_test={manifest.parameters.mult_test};qv_unqualified)"
+    )
     description = (
         f"iDiffIR {manifest.idiffir_version} ({manifest.estimator_version}) | "
-        f"gene={gene_id} | assembly={assembly_name} | "
+        f"gene={gene_id} | assembly={assembly_name} "
+        f"(source={manifest.reference.assembly_source};"
+        f"evidence={manifest.reference.identity_evidence}) | "
         f"contig_lengths={manifest.reference.contig_length_source} | "
         f"coords=1-based-closed->0-based-half-open | "
-        f"manifest_sha256={manifest_sha[:16]} | "
+        f"{limitation_note} | "
+        f"manifest_sha256={manifest_sha256[:16]} | "
         f"annotation_sha256={manifest.annotation_sha256[:16]} | "
         f"genomespy_schema={GENOMESPY_SCHEMA_VERSION}"
     )
@@ -340,6 +351,25 @@ def build_locus_genomespy_spec(
     }
 
 
+def build_locus_genomespy_spec(
+    manifest_path: Path | str,
+    *,
+    gene_id: str,
+    expected_assembly: str | None = None,
+    verify_hashes: bool = True,
+) -> dict[str, object]:
+    """Load, validate, and build a GenomeSpy 1.3.0 spec for one gene locus."""
+    resolved_manifest = Path(manifest_path)
+    bundle = load_result_bundle(resolved_manifest, verify_hashes=verify_hashes)
+    manifest_sha = compute_file_sha256(resolved_manifest)
+    return build_locus_genomespy_spec_from_bundle(
+        bundle,
+        manifest_sha256=manifest_sha,
+        gene_id=gene_id,
+        expected_assembly=expected_assembly,
+    )
+
+
 def write_locus_genomespy_spec(
     manifest_path: Path | str,
     *,
@@ -347,8 +377,9 @@ def write_locus_genomespy_spec(
     output_path: Path | str,
     expected_assembly: str | None = None,
     verify_hashes: bool = True,
+    base_dir: Path | None = None,
 ) -> Path:
-    """Build and write a GenomeSpy 1.3.0 JSON specification file for ``gene_id``."""
+    """Build and safely write a GenomeSpy 1.3.0 JSON specification file for ``gene_id``."""
     spec = build_locus_genomespy_spec(
         manifest_path,
         gene_id=gene_id,
@@ -356,6 +387,54 @@ def write_locus_genomespy_spec(
         verify_hashes=verify_hashes,
     )
     target = Path(output_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(spec, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-    return target
+    return safe_write_text(
+        target,
+        json.dumps(spec, indent=2, sort_keys=False) + "\n",
+        base_dir=base_dir,
+    )
+
+
+def export_genomespy_specs_batch(
+    manifest_path: Path | str,
+    *,
+    gene_ids: Sequence[str],
+    output_dir: Path | str,
+    expected_assembly: str | None = None,
+    verify_hashes: bool = True,
+) -> list[Path]:
+    """Validate and load the artifact bundle ONCE, then safely export specs for all ``gene_ids``."""
+    resolved_manifest = Path(manifest_path)
+    bundle = load_result_bundle(resolved_manifest, verify_hashes=verify_hashes)
+    manifest_sha = compute_file_sha256(resolved_manifest)
+
+    target_dir = Path(output_dir)
+    if target_dir.is_symlink():
+        raise ValueError(f"Refusing to export specs into symlink directory: '{target_dir}'.")
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    lower_counts: dict[str, int] = {}
+    for gid in gene_ids:
+        key = gid.lower()
+        lower_counts[key] = lower_counts.get(key, 0) + 1
+
+    written: list[Path] = []
+    for gid in gene_ids:
+        out_path = resolve_safe_output_path(
+            target_dir,
+            gid,
+            suffix=".genomespy.json",
+            disambiguate=lower_counts[gid.lower()] > 1,
+        )
+        spec = build_locus_genomespy_spec_from_bundle(
+            bundle,
+            manifest_sha256=manifest_sha,
+            gene_id=gid,
+            expected_assembly=expected_assembly,
+        )
+        safe_write_text(
+            out_path,
+            json.dumps(spec, indent=2, sort_keys=False) + "\n",
+            base_dir=target_dir,
+        )
+        written.append(out_path)
+    return written

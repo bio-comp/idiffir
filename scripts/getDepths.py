@@ -67,6 +67,9 @@ def _write_chromosome_outputs(
     chrom_key = _safe_chrom_stem(chromosome, disambiguate=disambiguate)
     cnt_path = outdir / f"{chrom_key}.cnt.gz"
     jct_path = outdir / f"{chrom_key}.jct.gz"
+    for target in (cnt_path, jct_path):
+        if target.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink output file: '{target}'.")
     with gzip.open(cnt_path, "wt", encoding="utf-8") as cnt_out:
         cnt_out.write(" ".join(str(int(val)) for val in depths))
         cnt_out.write("\n")
