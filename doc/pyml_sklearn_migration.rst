@@ -1,6 +1,16 @@
 PyML to scikit-learn Migration Design
 =====================================
 
+
+.. note::
+   **Historical / Superseded under IDIR-D-008 (Issue #63):** The vendored
+   ``iDiffIR/SpliceGrapher/`` package and ``scripts/migrate_classifier_archives.py``
+   were removed from the active iDiffIR repository. Active first-party splice-site
+   SVM training and inference live in ``iDiffIR.splice_core.filtering`` (``skops``
+   serialization with strict allowlist, fitted-state validation, SHA-256 verification,
+   and safe ZIP containment) and ``scripts/train_splice_site_svm.py``. Historical
+   SpliceGrapher classifier archives remain preserved only in pinned Git history.
+
 Summary
 -------
 This document defines the migration contract for SpliceGrapher classifiers currently bound to

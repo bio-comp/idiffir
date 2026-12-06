@@ -33,8 +33,8 @@ def _legacy_process_read(
     junctions: defaultdict[tuple[int, int], int],
     min_idx: int,
 ) -> None:
-    pos = read.pos
-    for op, length in read.cigar:
+    pos = read.reference_start
+    for op, length in read.cigartuples or ():
         if op == MATCH:
             start = max(0, pos - min_idx)
             end = min(len(depths), max(0, (pos + length) - min_idx))
@@ -70,7 +70,7 @@ def compute_depths_and_junctions(
             reads = handle.fetch(chrom, start, end)
             for read in reads:
                 _legacy_process_read(read, depths, junctions, min_idx)
-        except (ValueError, OSError):
+        except ValueError, OSError:
             for read in handle:
                 if read.reference_name != chrom:
                     continue

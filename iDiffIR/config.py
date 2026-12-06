@@ -7,7 +7,7 @@ from argparse import Namespace
 from enum import StrEnum
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -47,14 +47,12 @@ DEFAULT_SCRUB_PATTERNS: tuple[str, ...] = (
 
 
 def _reject_bool_numeric(value: object, *, field_name: str) -> object:
-    """Reject Python booleans passed into numeric fields."""
     if isinstance(value, bool):
         raise ValueError(f"'{field_name}' must be a numeric value, not bool")
     return value
 
 
 def _require_finite_float(value: float, *, field_name: str) -> float:
-    """Reject NaN and infinite floating-point values."""
     if not math.isfinite(value):
         raise ValueError(f"'{field_name}' must be a finite number")
     return value
@@ -77,7 +75,7 @@ class ObservabilitySettings(BaseSettings):
 
 
 class IDiffIRRunConfig(BaseModel):
-    """Validated boundary configuration for an `idiffir.py` execution."""
+    """Validated boundary configuration for an ``idiffir.py`` execution."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -94,10 +92,9 @@ class IDiffIRRunConfig(BaseModel):
     mult_test: MultipleTestMethod = MultipleTestMethod.QV
     event: EventType = EventType.IR
     verbose: bool = False
-    noplot: bool = False
-    shrink_introns: bool = False
-    graph_dirs: tuple[Path, ...] | None = None
-    graph_dirs_only: tuple[Path, ...] | None = None
+    reference_assembly: str = Field(default="unspecified", min_length=1)
+    write_artifacts: bool = True
+    export_genomespy_specs: bool = False
 
     @field_validator("coverage", "dexp_thresh", "fdrlevel", mode="before")
     @classmethod
@@ -163,27 +160,8 @@ class IDiffIRRunConfig(BaseModel):
                 raise ValueError(f"BAM file not found: {bam_path}")
         return value
 
-    @field_validator("graph_dirs", "graph_dirs_only")
-    @classmethod
-    def _validate_graph_dirs_exist(
-        cls,
-        value: tuple[Path, ...] | None,
-    ) -> tuple[Path, ...] | None:
-        if value is None:
-            return None
-        for directory in value:
-            if not directory.is_dir():
-                raise ValueError(f"Graph directory not found: {directory}")
-        return value
-
-    @model_validator(mode="after")
-    def _validate_graph_dir_exclusivity(self) -> IDiffIRRunConfig:
-        if self.graph_dirs is not None and self.graph_dirs_only is not None:
-            raise ValueError("Specify at most one of graph_dirs or graph_dirs_only")
-        return self
-
     def to_namespace(self) -> Namespace:
-        """Convert validated config to the legacy argparse Namespace shape."""
+        """Convert validated config to the StatNamespace-compatible argparse Namespace."""
         return Namespace(
             genemodel=str(self.genemodel),
             factor1bamfiles=[str(path) for path in self.factor1bamfiles],
@@ -198,10 +176,7 @@ class IDiffIRRunConfig(BaseModel):
             multTest=self.mult_test.value,
             event=self.event.value,
             verbose=self.verbose,
-            noplot=self.noplot,
-            shrink_introns=self.shrink_introns,
-            graphDirs=[str(p) for p in self.graph_dirs] if self.graph_dirs else None,
-            graphDirsOnly=(
-                [str(p) for p in self.graph_dirs_only] if self.graph_dirs_only else None
-            ),
+            reference_assembly=self.reference_assembly,
+            write_artifacts=self.write_artifacts,
+            export_genomespy_specs=self.export_genomespy_specs,
         )

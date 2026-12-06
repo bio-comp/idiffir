@@ -15,7 +15,7 @@ repos:
         types_or: [python, pyi]
         stages: [pre-commit]
       - id: full-local-gate
-        name: Qualify current clean HEAD before push
+        name: Qualify exact outgoing commit SHA(s) before push
         entry: uv run --locked python scripts/check_before_push.py
         language: system
         pass_filenames: false

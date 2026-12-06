@@ -60,4 +60,5 @@ def test_ci_workflow_enforces_lint_type_compile_coverage_and_wheel_gates() -> No
     assert "mypy iDiffIR scripts tests" in ci_workflow
     assert '-m "not performance"' in ci_workflow
     assert "--cov" in ci_workflow
-    assert "uv build --wheel" in ci_workflow
+    assert "uv build --wheel --no-build-isolation" in ci_workflow
+    assert "SpliceGrapher" in ci_workflow

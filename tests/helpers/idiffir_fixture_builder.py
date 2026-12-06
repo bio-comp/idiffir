@@ -13,6 +13,7 @@ class IDiffIRFixture:
 
 
 def _write_models(tmp_path: Path) -> tuple[Path, Path]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     gff3 = tmp_path / "model.gff3"
     gtf = tmp_path / "model.gtf"
 
@@ -39,7 +40,9 @@ def _write_models(tmp_path: Path) -> tuple[Path, Path]:
     return gff3, gtf
 
 
-def _segment(name: str, start: int, cigar: tuple[tuple[int, int], ...], query_len: int) -> pysam.AlignedSegment:
+def _segment(
+    name: str, start: int, cigar: tuple[tuple[int, int], ...], query_len: int
+) -> pysam.AlignedSegment:
     seg = pysam.AlignedSegment()
     seg.query_name = name
     seg.query_sequence = "A" * query_len
@@ -47,7 +50,7 @@ def _segment(name: str, start: int, cigar: tuple[tuple[int, int], ...], query_le
     seg.reference_id = 0
     seg.reference_start = start
     seg.mapping_quality = 60
-    seg.cigar = cigar
+    seg.cigartuples = list(cigar)
     seg.next_reference_id = -1
     seg.next_reference_start = -1
     seg.template_length = 0
@@ -70,7 +73,9 @@ def _add_gene_reads(
     reads.extend([(exon1_start + 40, ((0, 40), (3, 100), (0, 40)), 80)] * junction_reads)
 
 
-def _write_bam(path: Path, gene1_counts: tuple[int, int, int], gene2_counts: tuple[int, int, int]) -> None:
+def _write_bam(
+    path: Path, gene1_counts: tuple[int, int, int], gene2_counts: tuple[int, int, int]
+) -> None:
     header = {"HD": {"VN": "1.0"}, "SQ": [{"SN": "chr1", "LN": 2000}]}
     reads: list[tuple[int, tuple[tuple[int, int], ...], int]] = []
     _add_gene_reads(reads, 20, 130, 220, *gene1_counts)

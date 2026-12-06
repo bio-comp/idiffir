@@ -1,4 +1,4 @@
-"""Tests for parallel worker lifecycle, error propagation, and deadlock prevention."""
+"""Tests for parallel worker lifecycle, bounded slow-sibling cleanup, and deadlock prevention."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _square_with_jitter(value: int) -> int:
-    # Reverse delay so higher indices finish first, testing deterministic output ordering.
     time.sleep(0.01 * max(0, 4 - value))
     return value * value
 
@@ -38,6 +37,27 @@ def _crash_on_two(value: int) -> int:
         os._exit(1)
     time.sleep(0.05)
     return value
+
+
+def _fast_fail_with_slow_sibling(item: tuple[int, str]) -> int:
+    task_id, pid_file = item
+    if task_id == 0:
+        time.sleep(0.15)
+        raise ValueError("fast worker failure")
+    Path(pid_file).write_text(str(os.getpid()), encoding="utf-8")
+    # Slow sibling that would hang pool shutdown for 30s if not terminated.
+    time.sleep(30.0)
+    return task_id
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 @pytest.mark.unit
@@ -77,6 +97,27 @@ def test_execute_tasks_propagates_worker_exception(procs: int) -> None:
 
 
 @pytest.mark.integration
+def test_execute_tasks_terminates_slow_sibling_promptly_on_failure(tmp_path: Path) -> None:
+    """When one worker fails, a 30s slow sibling must be terminated cleanly in bounded time."""
+    pid_file = tmp_path / "slow_sibling.pid"
+    ctx = multiprocessing.get_context("spawn")
+    start = time.monotonic()
+    with pytest.raises(ValueError, match="fast worker failure"):
+        execute_tasks(
+            _fast_fail_with_slow_sibling,
+            [(0, str(pid_file)), (1, str(pid_file))],
+            procs=2,
+            mp_context=ctx,
+        )
+    elapsed = time.monotonic() - start
+    assert elapsed < 4.0, f"Slow sibling delayed failure cleanup: {elapsed:.2f}s"
+
+    if pid_file.exists():
+        sibling_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        assert not _is_pid_alive(sibling_pid), f"Slow sibling PID {sibling_pid} leaked"
+
+
+@pytest.mark.integration
 def test_execute_tasks_detects_abrupt_worker_exit_without_hanging() -> None:
     ctx = multiprocessing.get_context("spawn")
     with pytest.raises(WorkerExecutionError, match="terminated abruptly"):
@@ -91,7 +132,7 @@ def test_stat_worker_failure_propagates_in_bounded_subprocess(
     event_mode: str,
     procs: int,
 ) -> None:
-    """Missing BAM inside worker must fail fast rather than blocking forever on Queue.get()."""
+    """Missing BAM inside worker must fail fast rather than blocking forever."""
     gff = tmp_path / "model.gff3"
     gff.write_text(
         "##gff-version 3\n"
@@ -132,19 +173,18 @@ def test_stat_worker_failure_propagates_in_bounded_subprocess(
     exonic_flag = "True" if event_mode == "SE" else "False"
     script = (
         "import sys; from argparse import Namespace; "
-        "from iDiffIR.SpliceGrapher.formats.loader import loadGeneModels; "
+        "from iDiffIR.annotation import load_annotations; "
         "from iDiffIR.IntronModel import makeModels; "
         f"from iDiffIR.Stat import {fn_name}; "
         "gff, b1, b2, out, procs = sys.argv[1:6]; "
-        "gm = loadGeneModels(gff, verbose=False, outdir=out); "
-        f"recs = makeModels(gm, out, verbose=False, exonic={exonic_flag}, procs=1); "
+        "cat = load_annotations(gff, outdir=out); "
+        f"recs = makeModels(cat, out, verbose=False, exonic={exonic_flag}, procs=1); "
         "ns = Namespace(factor1bamfiles=[b1], factor2bamfiles=[b2], krange=[2,6], "
         "coverage=0.1, dexpThresh=10.0, procs=int(procs), multTest='BH', verbose=False); "
         f"{fn_name}(recs, ns, {{'chr1'}}, [1.0], [1.0]); "
         "print('CLEAN_EXIT')"
     )
 
-    # Healthy negative control completes cleanly (even with untestable events)
     cp_ok = subprocess.run(
         [
             sys.executable,
@@ -165,7 +205,6 @@ def test_stat_worker_failure_propagates_in_bounded_subprocess(
     assert cp_ok.returncode == 0, cp_ok.stdout + cp_ok.stderr
     assert "CLEAN_EXIT" in cp_ok.stdout
 
-    # Failing worker must exit non-zero promptly without timing out
     cp_fail = subprocess.run(
         [
             sys.executable,

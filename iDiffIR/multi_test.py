@@ -4,22 +4,15 @@
 #    (at your option) any later version.
 #
 #    Author: Michael Hamilton, Colorado State University, 2015
-"""Multiple-testing adjustment helpers for iDiffIR."""
+"""Multiple-testing adjustment helpers for iDiffIR (no plotting backend)."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 
-import matplotlib
 import numpy as np
 import numpy.typing as npt
 from scipy.interpolate import splev, splrep
-
-matplotlib.use("agg")
-import matplotlib.pyplot as plt
-from matplotlib import rc
-
-rc("text", usetex=False)
 
 
 def bonferroni(pvalues: Sequence[float]) -> list[float]:
@@ -50,7 +43,6 @@ def bh(pvalues: Sequence[float]) -> list[float]:
 def qvalues(
     pvalues: Sequence[float],
     splineDF: int = 3,
-    qplot: bool = False,
 ) -> tuple[list[float], npt.NDArray[np.float64], float]:
     """Compute historical Storey-Tibshirani q-values for ``pvalues``."""
     m = len(pvalues)
@@ -73,13 +65,6 @@ def qvalues(
 
     for i in range(m - 2, -1, -1):
         qvals[i] = min(qvals[i + 1], pi0 * m * float(p[i]) / float(i + 1))
-
-    if qplot:
-        plt.figure()
-        plt.plot(lams, pi0s, ".")
-        plt.plot(lams, preds[:-2], "-")
-        plt.savefig("lamdas.pdf")
-        plt.close()
 
     result: list[float] = [0.0] * m
     for i in range(m):

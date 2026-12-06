@@ -1,1171 +1,854 @@
-#
 #    This program is free software: you can redistribute it and/or modify
 #    it under the terms of the GNU General Public License as published by
 #    the Free Software Foundation, either version 3 of the License, or
 #    (at your option) any later version.
-
-#    This program is distributed in the hope that it will be useful,
-#    but WITHOUT ANY WARRANTY; without even the implied warranty of
-#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-#    GNU General Public License for more details.
-
-#    You should have received a copy of the GNU General Public License
-#    along with this program.  If not, see <http://www.gnu.org/licenses/>.
-#
 #
 #    Author: Michael Hamilton, Colorado State University, 2016
 #    Contact: <mike.hamilton7@gmail.com>
-"""Statistical functions for **iDiffIR**
+"""Historical differential intron-retention and exon-skipping statistics for iDiffIR.
 
+Preserves the exact historical estimator formulas, common-junction intersection,
+pseudocount optimization grid ``aVals``, multiple-testing families (``BH``,
+``BF``, ``QV``), and the verified Python 3 junction-iterator fix, while adding
+strict typing and explicit per-event tested/untested/unassessable status tracking.
 """
 
-from iDiffIR.SpliceGrapher.SpliceGraph       import *
-from scipy.stats import t,gmean, hmean, sem, ttest_1samp
-from scipy.stats import norm as sNorm
-#from scipy.stats import variance as coeffVar
-from scipy.cluster.vq import kmeans,vq
-from iDiffIR.multi_test import bh,qvalues,bonferroni
+from __future__ import annotations
+
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
 from itertools import chain
-import numpy, os, sys
-import iDiffIR.multi_test as multi_test
-sys.setrecursionlimit(10000)
-from multiprocessing import Pool, freeze_support, Queue, Process
-from iDiffIR.BamfileIO import *
+from typing import Protocol
+
+import numpy
+import numpy.typing as npt
+from scipy.stats import gmean
+from scipy.stats import norm as sNorm
+
+from iDiffIR.BamfileIO import DepthArray, JunctionCounts, getDepthsFromBamfiles
 from iDiffIR.execution import execute_tasks
-from numpy.linalg import norm
-EPS=10**-5
+from iDiffIR.IntronModel import ExonModel, IntronModel
+from iDiffIR.multi_test import bh, bonferroni, qvalues
+
+sys.setrecursionlimit(10000)
+
+EPS: float = 1e-5
+FloatArray = npt.NDArray[numpy.float64]
 
 
-def removePositionalBias( geneRecords, f1Dict, f2Dict, numClusts, verbose=True ):
-    """Removes primer bias by smoothing read depths.
+class StatNamespace(Protocol):
+    """Minimal configuration interface required by statistical routines."""
 
-    Depricated
-    """
-    THREE_PRIME_BIAS = 0
-    FIVE_PRIME_BIAS  = 1
-    CENTRAL_BIAS     = 2
-    TERMINAL_BIAS    = 3
-    UNIFORM_BIAS     = 4
-
-    bMap = {0:'3', 1:'5', 2:'C', 3:'T', 4:'U'}
-    sys.stderr.write('\tAdjusting read depths for positional bias...\n')
-    f1Reps = len(f1Dict[next(iter(f1Dict.keys()))])
-    f2Reps = len(f2Dict[next(iter(f2Dict.keys()))])
-    f1Codes    = [ list() for _ in range( f1Reps ) ]
-    f2Codes    = [ list() for _ in range( f2Reps ) ]
-    f1Cnt      = {}
-    f2Cnt      = {}
-    f1GeneCodes    = [ list() for _ in range( f1Reps ) ]
-    f2GeneCodes    = [ list() for _ in range( f2Reps ) ]
-
-    f1Weights  = [ list() for _ in range( f1Reps ) ]
-    f2Weights  = [ list() for _ in range( f2Reps ) ]
-
-    soffset = 0
-    eoffset = 1
-
-    for i in range( f1Reps ):
-        allBins = []
-        tested  = []
-        if verbose:
-            sys.stderr.write('\tAdjusting read depths for Factor 1 Rep %d...\n'%(i+1))
-        for gene in geneRecords:
-            expR = []
-            for s,e in gene.exons:
-                expR.extend(
-                    f1Dict[gene.gid][i][(s+soffset):(e+eoffset)].tolist())
-
-            tot = float(sum( expR))
-            mu = float(numpy.mean(expR))
-            # no expression
-            if tot == 0:
-                tested.append(False)
-            else:
-                tested.append(True)
-                bins = numpy.array_split(expR, 10)
-                allBins.append(numpy.array([ (sum(x)+mu)/tot for x in bins ]))
-        allBins = numpy.array(allBins)
-        codes, distortion = kmeans(allBins,
-                                   k_or_guess=numClusts,
-                                   thresh=10**(-100))
-
-        f1Codes[i] = codes
-        rlabels, dist = vq( allBins, codes)
-        for c in range( numClusts ):
-            f1Cnt[c] = rlabels.tolist().count(c)
-
-        wts = [ [ max(X)/xi for xi in X ] for X in codes ]
-        gWts = [ ]
-        idx = 0
-        for test in tested:
-            if test:
-                #lWts = numpy.array([ max(allBins[idx]) / xi for xi in allBins[idx]])
-                #gWts.append( (wts[rlabels[idx]]+lWts)/2.0 )
-                gc = rlabels[idx]
-                gWts.append( wts[rlabels[idx]]  )
-                f1GeneCodes[i].append(gc)
-                idx += 1
-            else:
-                f1GeneCodes[i].append(None)
-                gWts.append(numpy.array([1.0]*10))
-
-        f1Weights[i] = gWts
-
-    for i in range( f2Reps ):
-        allBins = []
-        tested  = []
-        if verbose:
-            sys.stderr.write('\tAdjusting read depths for Factor 2 Rep %d...\n'%(i+1))
-        for gene in geneRecords:
-            expR = []
-            for s,e in gene.exons:
-                expR.extend(
-                    f2Dict[gene.gid][i][(s+soffset):(e+eoffset)].tolist())
-
-            tot = float(sum( expR))
-            mu = float(numpy.mean(expR))
-            # no expression
-            if tot == 0:
-                tested.append(False)
-            else:
-                tested.append(True)
-                bins = numpy.array_split(expR, 10)
-                allBins.append(numpy.array([ (sum(x)+mu)/tot for x in bins ]))
-        allBins = numpy.array(allBins)
-        codes, distortion = kmeans(allBins,
-                                   k_or_guess=numClusts,
-                                   thresh=10**(-100))
-
-        f2Codes[i] = codes
-        rlabels, dist = vq( allBins, codes)
-        for c in range( numClusts ):
-            f2Cnt[c] = rlabels.tolist().count(c)
-
-        wts = [ [ max(X)/xi for xi in X ] for X in codes ]
-        gWts = [ ]
-        idx = 0
-        for test in tested:
-            if test:
-                #lWts = numpy.array([ max(allBins[idx]) / xi for xi in allBins[idx]])
-                #gWts.append( (wts[rlabels[idx]]+lWts)/2.0 )
-                gc = rlabels[idx]
-                gWts.append(wts[rlabels[idx]])
-                f2GeneCodes[i].append(gc)
-                idx += 1
-            else:
-                f2GeneCodes[i].append(None)
-                gWts.append(numpy.array([1.0]*10))
-
-        f2Weights[i] = gWts
-
-    for gidx, gene in enumerate( geneRecords):
-        gene.f1BiasWts = [ f1Weights[idx][gidx] for idx in range(f1Reps) ]
-        tot = sum( [e-s for s,e in gene.exons])
-        fracs = [ (e-s)/float(tot) for s,e in gene.exons]
-        gene.f1ExonWts = [ ]
-        for i in range( f1Reps ):
-
-            wts = [ ]
-            offset = 0
-            for idx in range(len(gene.exons)):
-                s,e = (int(numpy.floor(offset*10)),
-                       int(numpy.ceil( (offset+fracs[idx])*10)))
-                wts.append( numpy.mean(gene.f1BiasWts[i][s:e]) )
-                offset += fracs[idx]
-            wts = [ xi/min(wts) for xi in wts]
-            gene.f1ExonWts.append(wts)
-
-        gene.f2BiasWts = [ f2Weights[idx][gidx] for idx in range(f2Reps) ]
-        gene.f2ExonWts = [ ]
-
-        for i in range( f2Reps ):
-            wts = [ ]
-            offset = 0
-            for idx in range(len(gene.exons)):
-                s,e = (int(numpy.floor(offset*10)),
-                       int(numpy.ceil( (offset+fracs[idx])*10)))
-                wts.append( numpy.mean(gene.f2BiasWts[i][s:e]) )
-                offset += fracs[idx]
-            wts = [ xi/min(wts) for xi in wts]
-            gene.f2ExonWts.append(wts)
-
-    return f1Codes, f2Codes, f1Cnt, f2Cnt
-
-def computeNormFactors( geneRecords, f1Dict, f2Dict, verbose=False ):
-    """Compute library norm factors for each replicate and
-    separately for both introns and exons
-
-    Depricated
-    """
-    if verbose:
-        sys.stderr.write('\tComputing library size factors...\n')
-    f1Reps = len(f1Dict[next(iter(f1Dict.keys()))])
-    f2Reps = len(f2Dict[next(iter(f2Dict.keys()))])
-    f1ExonExp   = [ list() for _ in range( f1Reps ) ]
-    f2ExonExp   = [ list() for _ in range( f2Reps ) ]
-    f1IntronExp = [ list() for _ in range( f1Reps ) ]
-    f2IntronExp = [ list() for _ in range( f2Reps ) ]
-
-    for gene in geneRecords:
-        soffset = 0
-        eoffset = 1
-        for i in range( f1Reps ):
-            f1ExonExp[i].extend( [ numpy.mean(
-                        f1Dict[gene.gid][i][(s+soffset):(e+eoffset)]) for s,e in gene.exons] )
-
-            f1IntronExp[i].extend( [ numpy.mean(
-                        f1Dict[gene.gid][i][(s+soffset):(e+eoffset)]) for s,e in gene.introns ] )
-
-        for i in range( f2Reps ):
-            f2ExonExp[i].extend( [ numpy.mean(
-                        f2Dict[gene.gid][i][(s+soffset):(e+eoffset)]) for s,e in gene.exons] )
-            f2IntronExp[i].extend( [ numpy.mean(
-                        f2Dict[gene.gid][i][(s+soffset):(e+eoffset)]) for s,e in gene.introns ] )
-
-    k = int(numpy.log2(max([numpy.mean(
-                        [ x for x in b if x > 0 ]) for b in f1ExonExp+f2ExonExp])))
-
-    f1ExonExp   = [ sum(x) for x in f1ExonExp ]
-    f2ExonExp   = [ sum(x) for x in f2ExonExp ]
-    f1IntronExp = [ sum(x) for x in f1IntronExp ]
-    f2IntronExp = [ sum(x) for x in f2IntronExp ]
-
-    exonNorm = max(f1ExonExp+f2ExonExp)
-    f1ExonExp   = exonNorm / numpy.array( f1ExonExp )
-    f2ExonExp   = exonNorm / numpy.array( f2ExonExp )
-
-    intronNorm = max(f1IntronExp+f2IntronExp)
-
-    f1IntronExp = intronNorm / numpy.array( f1IntronExp )
-    f2IntronExp = intronNorm / numpy.array( f2IntronExp )
-
-    return f1ExonExp, f2ExonExp, f1IntronExp, f2IntronExp, k
-
-def computeNormFactorsAdj( geneRecords, f1Dict, f2Dict, verbose=False ):
-    """Compute library norm factors for each replicate and
-    separately for both introns and exons
-
-    Depricated
-    """
-    if verbose:
-        sys.stderr.write('\tComputing library size factors...\n')
-    f1Reps = len(f1Dict[next(iter(f1Dict.keys()))])
-    f2Reps = len(f2Dict[next(iter(f2Dict.keys()))])
-    f1ExonExp   = [ list() for _ in range( f1Reps ) ]
-    f2ExonExp   = [ list() for _ in range( f2Reps ) ]
-    f1IntronExp = [ list() for _ in range( f1Reps ) ]
-    f2IntronExp = [ list() for _ in range( f2Reps ) ]
-
-    for gene in geneRecords:
-        soffset = 0
-        eoffset = 1
-        for i in range( f1Reps ):
-            f1ExonExp[i].extend( [ numpy.mean(
-                        f1Dict[gene.gid][i][(gene.exons[e][0]+soffset):(gene.exons[e][1]+eoffset)]*gene.f1ExonWts[i][e]) for e in range(len(gene.exons)) ] )
-
-            f1IntronExp[i].extend( [ numpy.mean(
-                        f1Dict[gene.gid][i][(gene.introns[idx][0]+soffset):(gene.introns[idx][1]+eoffset)]*(gene.f1ExonWts[i][idx]+gene.f1ExonWts[i][idx+1])/2.0) for idx in range(len(gene.introns)) ] )
-
-        for i in range( f2Reps ):
-            f2ExonExp[i].extend( [ numpy.mean(
-                        f2Dict[gene.gid][i][(gene.exons[e][0]+soffset):(gene.exons[e][1]+eoffset)]*gene.f2ExonWts[i][e]) for e in range(len(gene.exons)) ] )
-            f2IntronExp[i].extend( [ numpy.mean(
-                        f2Dict[gene.gid][i][(gene.introns[idx][0]+soffset):(gene.introns[idx][1]+eoffset)]*(gene.f2ExonWts[i][idx]+gene.f2ExonWts[i][idx+1])/2.0) for idx in range(len(gene.introns)) ] )
-
-    k = int(numpy.log2(max([numpy.mean(
-                        [ x for x in b if x > 0 ]) for b in f1ExonExp+f2ExonExp])))
-
-    f1ExonExp   = [ sum(x) for x in f1ExonExp ]
-    f2ExonExp   = [ sum(x) for x in f2ExonExp ]
-    f1IntronExp = [ sum(x) for x in f1IntronExp ]
-    f2IntronExp = [ sum(x) for x in f2IntronExp ]
-
-    exonNorm = max(f1ExonExp+f2ExonExp)
-    f1ExonExp   = exonNorm / numpy.array( f1ExonExp )
-    f2ExonExp   = exonNorm / numpy.array( f2ExonExp )
-
-    intronNorm = max(f1IntronExp+f2IntronExp)
-
-    f1IntronExp = intronNorm / numpy.array( f1IntronExp )
-    f2IntronExp = intronNorm / numpy.array( f2IntronExp )
-
-    return f1ExonExp, f2ExonExp, f1IntronExp, f2IntronExp, k
-
-class _ListQueue:
-    """In-memory single-item queue adapter for legacy worker compatibility."""
-
-    def __init__(self, items):
-        self._items = list(items)
-
-    def get(self):
-        return self._items.pop(0)
-
-    def put(self, item):
-        self._items.append(item)
+    factor1bamfiles: list[str]
+    factor2bamfiles: list[str]
+    krange: Sequence[int]
+    coverage: float
+    dexpThresh: float
+    procs: int
+    multTest: str
+    verbose: bool
 
 
-def _compute_single_gene_ir(task):
+@dataclass(frozen=True)
+class _IRGeneWorkerOutcome:
+    gene_id: str
+    tested: bool
+    gene_status_reason: str
+    event_status_reasons: list[str]
+    serr: float = 0.0
+    f1_norm: float = 1.0
+    f2_norm: float = 1.0
+    f1_exp: float = 0.0
+    f2_exp: float = 0.0
+    gene_exp: float = 0.0
+    ir_exp: list[float | None] | None = None
+    ir_fc: list[float | None] | None = None
+    ir_tested: list[bool] | None = None
+    ir_stat: list[list[float] | None] | None = None
+    ir_arat1: list[float | None] | None = None
+    ir_arat2: list[float | None] | None = None
+    ir_rrat1: list[float | None] | None = None
+    ir_rrat2: list[float | None] | None = None
+
+
+@dataclass(frozen=True)
+class _SEGeneWorkerOutcome:
+    gene_id: str
+    tested: bool
+    gene_status_reason: str
+    event_status_reasons: list[str]
+    serr: float = 0.0
+    f1_norm: float = 1.0
+    f2_norm: float = 1.0
+    f1_exp: float = 0.0
+    f2_exp: float = 0.0
+    gene_exp: float = 0.0
+    se_exp: list[float | None] | None = None
+    se_fc: list[float | None] | None = None
+    se_tested: list[bool] | None = None
+    se_stat: list[list[float] | None] | None = None
+
+
+@dataclass(frozen=True)
+class _SingleIntronEval:
+    tested: bool
+    reason: str
+    ir_exp: float | None
+    ir_fc: float | None
+    ir_stat: list[float] | None
+    ir_arat1: float | None
+    ir_arat2: float | None
+    ir_rrat1: float | None
+    ir_rrat2: float | None
+
+
+@dataclass(frozen=True)
+class _SingleSEEval:
+    tested: bool
+    reason: str
+    se_exp: float | None
+    se_fc: float | None
+    se_stat: list[float] | None
+
+
+def _cosine_similarity(vec1: FloatArray, vec2: FloatArray) -> float:
+    denom = EPS + float(numpy.linalg.norm(vec1)) * float(numpy.linalg.norm(vec2))
+    return float(numpy.dot(vec1, vec2)) / denom
+
+
+def _evaluate_intron_event(
+    gene: IntronModel,
+    idx: int,
+    f1_depths: DepthArray,
+    f2_depths: DepthArray,
+    f1_juncs: list[JunctionCounts],
+    f2_juncs: list[JunctionCounts],
+    all_jcts: set[tuple[int, int]],
+    f1_lnorm: Sequence[float],
+    f2_lnorm: Sequence[float],
+    f1_expr: FloatArray,
+    f2_expr: FloatArray,
+    a_vals: range,
+    coverage_thresh: float,
+) -> _SingleIntronEval:
+    s, e = gene.introns[idx]
+    sr, er = gene.intronsR[idx]
+    ls, le = gene.exons[idx]
+    rs, re = gene.exons[idx + 1]
+
+    if s + 1 >= e or ls + 1 >= le or rs + 1 >= re:
+        return _SingleIntronEval(
+            tested=False,
+            reason="invalid_flanking_span",
+            ir_exp=None,
+            ir_fc=None,
+            ir_stat=None,
+            ir_arat1=None,
+            ir_arat2=None,
+            ir_rrat1=None,
+            ir_rrat2=None,
+        )
+
+    f1_int = numpy.array(
+        [f1_depths[i][(s + 1) : e] * f1_lnorm[i] for i in range(len(f1_lnorm))]
+    ).mean(0)
+    f2_int = numpy.array(
+        [f2_depths[i][(s + 1) : e] * f2_lnorm[i] for i in range(len(f2_lnorm))]
+    ).mean(0)
+    f1_int_r = numpy.array(
+        [(f1_depths[i][(s + 1) : e] - 1) * f1_lnorm[i] for i in range(len(f1_lnorm))]
+    ).mean(0)
+    f2_int_r = numpy.array(
+        [(f2_depths[i][(s + 1) : e] - 1) * f2_lnorm[i] for i in range(len(f2_lnorm))]
+    ).mean(0)
+    f1_int_exp = numpy.array([(f1_depths[i][(s + 1) : e] - 1).mean() for i in range(len(f1_lnorm))])
+    f2_int_exp = numpy.array([(f2_depths[i][(s + 1) : e] - 1).mean() for i in range(len(f2_lnorm))])
+
+    arat1 = float(numpy.mean(f1_int_exp / f1_expr))
+    arat2 = float(numpy.mean(f2_int_exp / f2_expr))
+
+    # Materialize common junctions encompassing intron so every replicate and factor reads them.
+    ir_jcts = [sj for sj in all_jcts if sj[0] <= s + 1 and sj[1] >= e - 1]
+    ir_jcts1 = numpy.array(
+        [sum(f1_juncs[i].get(sj, 0) for sj in ir_jcts) for i in range(len(f1_lnorm))]
+    )
+    ir_jcts2 = numpy.array(
+        [sum(f2_juncs[i].get(sj, 0) for sj in ir_jcts) for i in range(len(f2_lnorm))]
+    )
+    ir_jcts1_a = numpy.array(
+        [max(float(f1_int_exp[i]), float(ir_jcts1[i])) + EPS for i in range(len(ir_jcts1))]
+    )
+    ir_jcts2_a = numpy.array(
+        [max(float(f2_int_exp[i]), float(ir_jcts2[i])) + EPS for i in range(len(ir_jcts2))]
+    )
+    rrat1 = float(numpy.mean(f1_int_exp / ir_jcts1_a))
+    rrat2 = float(numpy.mean(f2_int_exp / ir_jcts2_a))
+
+    f1_exon_l = numpy.array(
+        [(f1_depths[i][ls:le] - 1) * f1_lnorm[i] for i in range(len(f1_lnorm))]
+    ).mean(0)
+    f1_exon_r = numpy.array(
+        [(f1_depths[i][rs:re] - 1) * f1_lnorm[i] for i in range(len(f1_lnorm))]
+    ).mean(0)
+    f2_exon_l = numpy.array(
+        [(f2_depths[i][ls:le] - 1) * f2_lnorm[i] for i in range(len(f2_lnorm))]
+    ).mean(0)
+    f2_exon_r = numpy.array(
+        [(f2_depths[i][rs:re] - 1) * f2_lnorm[i] for i in range(len(f2_lnorm))]
+    ).mean(0)
+
+    f1_int_m = float(numpy.mean(f1_int))
+    f2_int_m = float(numpy.mean(f2_int))
+
+    f1_lss = numpy.asarray(list(f1_exon_l[-10:]) + list(f1_int_r[:11]), dtype=numpy.float64) + 1.0
+    f1_rss = numpy.asarray(list(f1_int_r[-10:]) + list(f1_exon_r[:11]), dtype=numpy.float64) + 1.0
+    f2_lss = numpy.asarray(list(f2_exon_l[-10:]) + list(f2_int_r[:11]), dtype=numpy.float64) + 1.0
+    f2_rss = numpy.asarray(list(f2_int_r[-10:]) + list(f2_exon_r[:11]), dtype=numpy.float64) + 1.0
+    cos_l = _cosine_similarity(f1_lss, f2_lss)
+    cos_r = _cosine_similarity(f1_rss, f2_rss)
+
+    tested, reason = _check_ir_eligibility(
+        gene=gene,
+        sr=sr,
+        er=er,
+        f1_int_r=f1_int_r,
+        f2_int_r=f2_int_r,
+        coverage_thresh=coverage_thresh,
+    )
+    if not tested:
+        return _SingleIntronEval(
+            tested=False,
+            reason=reason,
+            ir_exp=None,
+            ir_fc=None,
+            ir_stat=None,
+            ir_arat1=arat1,
+            ir_arat2=arat2,
+            ir_rrat1=rrat1,
+            ir_rrat2=rrat2,
+        )
+
+    numer = [float(numpy.log2(2**a + f1_int_m * gene.f1Norm)) for a in a_vals]
+    denom = [float(numpy.log2(2**a + f2_int_m * gene.f2Norm)) for a in a_vals]
+    ir_fc = float(numpy.log2(f1_int_m * gene.f1Norm + EPS)) - float(
+        numpy.log2(f2_int_m * gene.f2Norm + EPS)
+    )
+    ir_exp = 0.5 * (
+        float(numpy.log2(f1_int_m * gene.f1Norm + EPS))
+        + float(numpy.log2(f2_int_m * gene.f2Norm + EPS))
+    )
+    length_weight = float(numpy.log2(e - s + 1))
+    cos_sum = cos_l + cos_r
+    ir_stat = [((numer[i] - denom[i]) * length_weight) / cos_sum for i in range(len(numer))]
+    return _SingleIntronEval(
+        tested=True,
+        reason="tested",
+        ir_exp=ir_exp,
+        ir_fc=ir_fc,
+        ir_stat=ir_stat,
+        ir_arat1=arat1,
+        ir_arat2=arat2,
+        ir_rrat1=rrat1,
+        ir_rrat2=rrat2,
+    )
+
+
+def _check_ir_eligibility(
+    *,
+    gene: IntronModel,
+    sr: int,
+    er: int,
+    f1_int_r: FloatArray,
+    f2_int_r: FloatArray,
+    coverage_thresh: float,
+) -> tuple[bool, str]:
+    for ov_start, ov_end in gene.overlap:
+        if min(ov_end, er) - max(sr, ov_start) > 0.25 * (er - sr + 1):
+            return False, "antisense_gene_overlap"
+    f1_cov = float(numpy.sum(f1_int_r >= 1)) / float(len(f1_int_r))
+    f2_cov = float(numpy.sum(f2_int_r >= 1)) / float(len(f2_int_r))
+    if max(f1_cov, f2_cov) < coverage_thresh:
+        return False, "below_coverage_threshold"
+    if gene.f1Norm < gene.f2Norm and f2_cov < f1_cov:
+        return False, "asymmetric_de_coverage_filter"
+    if gene.f2Norm < gene.f1Norm and f1_cov < f2_cov:
+        return False, "asymmetric_de_coverage_filter"
+    return True, "tested"
+
+
+def _compute_single_gene_ir(
+    task: tuple[IntronModel, StatNamespace, Sequence[float], Sequence[float]],
+) -> _IRGeneWorkerOutcome:
     """Execute IR statistics for one ``(gene, nspace, f1LNorm, f2LNorm)`` tuple."""
-    in_queue = _ListQueue([task, "STOP"])
-    out_queue = _ListQueue([])
-    procGeneStatsIR(in_queue, out_queue)
-    return out_queue.get()
+    gene, nspace, f1_lnorm, f2_lnorm = task
+    f1_depths, f2_depths, f1_juncs, f2_juncs = getDepthsFromBamfiles(
+        gene, nspace.factor1bamfiles, nspace.factor2bamfiles
+    )
+    junction_sets = [set(x.keys()) for x in f1_juncs] + [set(x.keys()) for x in f2_juncs]
+    all_jcts = set.intersection(*junction_sets) if junction_sets else set()
+    a_vals = range(nspace.krange[0], nspace.krange[1] + 1)
 
+    if len(gene.introns) == 0:
+        return _IRGeneWorkerOutcome(gene.gid, False, "gene_no_introns", [])
+    if float(numpy.sum(f1_depths.mean(0))) == 0.0 or float(numpy.sum(f2_depths.mean(0))) == 0.0:
+        return _IRGeneWorkerOutcome(
+            gene.gid,
+            False,
+            "zero_condition_expression",
+            ["zero_condition_expression"] * len(gene.introns),
+        )
 
-def _compute_single_gene_se(task):
-    """Execute SE statistics for one ``(gene, nspace, f1LNorm, f2LNorm)`` tuple."""
-    in_queue = _ListQueue([task, "STOP"])
-    out_queue = _ListQueue([])
-    procGeneStatsSE(in_queue, out_queue)
-    return out_queue.get()
+    serr, f1_norm, f2_norm, f1_exp, f2_exp, f1_expr, f2_expr, _fc = computeSE(
+        gene, f1_depths, f2_depths, f1_lnorm, f2_lnorm
+    )
+    if max(f1_norm, f2_norm) > nspace.dexpThresh:
+        return _IRGeneWorkerOutcome(
+            gene.gid,
+            False,
+            "differential_gene_expression_exceeded",
+            ["differential_gene_expression_exceeded"] * len(gene.introns),
+            serr=serr,
+            f1_norm=f1_norm,
+            f2_norm=f2_norm,
+            f1_exp=f1_exp,
+            f2_exp=f2_exp,
+            gene_exp=gene.geneExp,
+        )
 
+    f1_depths = f1_depths + 1
+    f2_depths = f2_depths + 1
+    gene.serr = serr
+    gene.f1Norm = f1_norm
+    gene.f2Norm = f2_norm
+    gene.f1exp = f1_exp
+    gene.f2exp = f2_exp
 
-def procGeneStatsIR( tasks, test_status):
-    """Wrapper to compute IR statistics for a gene
-    """
-    for gene, nspace, f1LNorm, f2LNorm in iter(tasks.get, 'STOP'):
-        f1Depths, f2Depths, f1Juncs, f2Juncs =  getDepthsFromBamfiles( gene,
-                                                                       nspace.factor1bamfiles,
-                                                                       nspace.factor2bamfiles
-                                                                   )
-        junction_sets = [set(x.keys()) for x in f1Juncs] + [set(x.keys()) for x in f2Juncs]
-        allJcts = set.intersection(*junction_sets) if junction_sets else set()
-        aVals = range(nspace.krange[0], nspace.krange[1]+1)
-        # nothing to test
-
-        # .. todo:: change to search for undetected splice juntions
-        #           if requested
-        if len(gene.introns) == 0:
-            test_status.put((gene.gid, False))
-            continue
-        # filter genes with no expression or too much differential gene expression
-        if numpy.sum( numpy.array(f1Depths).mean(0) ) == 0 or \
-                numpy.sum( numpy.array(f2Depths).mean(0) ) == 0:
-            test_status.put((gene.gid, False))
-            continue
-
-        # create stats arrays for each
-        # IR event
-        nIRs = len(gene.introns)
-        IRFC = [ ]
-        IRfc = [ ]
-        IRexp = [ ]
-        IRserrs = []
-        IRstat = []
-        IRTested = [ ]
-        IRArat1 = [ ]
-        IRArat2 = [ ]
-        IRRrat1 = [ ]
-        IRRrat2 = [ ]
-
-        serr, f1Norm,f2Norm, f1exp, f2exp, f1expr, f2expr, fc = computeSE( gene, f1Depths,
-                                                                           f2Depths, f1LNorm,
-                                                                           f2LNorm)
-        if max(f1Norm, f2Norm) > nspace.dexpThresh:
-            test_status.put((gene.gid, False))
-            continue
-
-        f1Depths += 1
-        f2Depths += 1
-
-        gene.serr = serr
-        gene.f1Norm = f1Norm
-        gene.f2Norm = f2Norm
-        gene.f1exp = f1exp
-        gene.f2exp = f2exp
-
-        for k,r  in enumerate(gene.introns):
-            s,e = r
-            sr, er = gene.intronsR[k]
-            ls,le = gene.exons[k]
-            rs,re = gene.exons[k+1]
-
-            # make sure intron and flanking exons exist
-            if s+1 >= e or ls+1 >= le or rs+1 >= re:
-                IRTested.append(False)
-                IRFC.append(None)
-                IRfc.append(None)
-                IRexp.append(None)
-                IRstat.append(None)
-                IRArat1.append(None)
-                IRArat2.append(None)
-                IRRrat1.append(None)
-                IRRrat2.append(None)
-
-                continue
-
-            if False:#biasAdj:
-                f1Int = numpy.array([f1ExpV[i][(s+1):(e)] * f1IntronNorm[i] * ((gene.f1ExonWts[i][k] + gene.f1ExonWts[i][k+1]) / 2.0)\
-                                         for i in range(len(f1IntronNorm))]).mean(0)
-                f2Int = numpy.array([f2ExpV[i][(s+1):(e)] * f2LNorm[i] * ((gene.f2ExonWts[i][k] + gene.f2ExonWts[i][k+1]) / 2.0)\
-                                         for i in range(len(f2LNorm))]).mean(0)
-
-            else:
-                f1Int = numpy.array([f1Depths[i][(s+1):(e)] * f1LNorm[i]\
-                                     for i in range(len(f1LNorm))]).mean(0)
-                f2Int = numpy.array([f2Depths[i][(s+1):(e)] * f2LNorm[i]\
-                                     for i in range(len(f2LNorm))]).mean(0)
-
-                f1IntR = numpy.array([(f1Depths[i][(s+1):(e)]-1) * f1LNorm[i]\
-                                      for i in range(len(f1LNorm))]).mean(0)
-                f2IntR = numpy.array([(f2Depths[i][(s+1):(e)]-1) * f2LNorm[i]\
-                                      for i in range(len(f2LNorm))]).mean(0)
-                f1Intexp = numpy.array([(f1Depths[i][(s+1):(e)]-1).mean() \
-                                      for i in range(len(f1LNorm))])
-                f2Intexp = numpy.array([(f2Depths[i][(s+1):(e)]-1).mean() \
-                                      for i in range(len(f2LNorm))])
-
-                IRArat1.append(numpy.mean(f1Intexp/f1expr))
-                IRArat2.append(numpy.mean(f2Intexp/f2expr))
-
-                ratA1 = min(1.0, numpy.mean(f1Intexp/f1expr)+EPS)
-                ratA2 = min(1.0, numpy.mean(f2Intexp/f2expr)+EPS)
-
-                # Materialize common junctions encompassing intron so all replicates/factors read them.
-                irJcts = [sj for sj in allJcts if sj[0] <= s + 1 and sj[1] >= e - 1]
-                irJcts1 = numpy.array(
-                    [sum(f1Juncs[i].get(sj, 0) for sj in irJcts) for i in range(len(f1LNorm))]
-                )
-                irJcts2 = numpy.array(
-                    [sum(f2Juncs[i].get(sj, 0) for sj in irJcts) for i in range(len(f2LNorm))]
-                )
-                irJcts1A = numpy.array([max(f1Intexp[i], irJcts1[i])+EPS for i in range(len(irJcts1))])
-                irJcts2A = numpy.array([max(f2Intexp[i], irJcts2[i])+EPS for i in range(len(irJcts2))])
-                ratR1 = numpy.mean(f1Intexp/irJcts1A)
-                ratR2 = numpy.mean(f2Intexp/irJcts2A)
-
-                IRRrat1.append( ratR1 )
-                IRRrat2.append( ratR2 )
-
-            if False:#biasAdj:
-                f1ExonL = numpy.array([f1ExpV[i][ls:le]*f1LNorm[i]*gene.f1ExonWts[i][k] \
-                                           for i in range(len(f1LNorm))]).mean(0)
-                f1ExonR = numpy.array([f1ExpV[i][rs:re]*f1LNorm[i]*gene.f1ExonWts[i][k+1] \
-                                           for i in range(len(f1LNorm))]).mean(0)
-                f2ExonL = numpy.array([f2ExpV[i][ls:le]*f2LNorm[i]*gene.f2ExonWts[i][k] \
-                                           for i in range(len(f2LNorm))]).mean(0)
-                f2ExonR = numpy.array([f2ExpV[i][rs:re]*f2LNorm[i]*gene.f2ExonWts[i][k+1] \
-                                           for i in range(len(f2LNorm))]).mean(0)
-            else:
-                f1ExonL = numpy.array([(f1Depths[i][ls:le]-1)*f1LNorm[i] \
-                                           for i in range(len(f1LNorm))]).mean(0)
-                f1ExonR = numpy.array([(f1Depths[i][rs:re]-1)*f1LNorm[i] \
-                                           for i in range(len(f1LNorm))]).mean(0)
-                f2ExonL = numpy.array([(f2Depths[i][ls:le]-1)*f2LNorm[i] \
-                                           for i in range(len(f2LNorm))]).mean(0)
-                f2ExonR = numpy.array([(f2Depths[i][rs:re]-1)*f2LNorm[i] \
-                                           for i in range(len(f2LNorm))]).mean(0)
-
-            #intserrs.append(serr)
-            f1Intm = numpy.mean(f1Int)
-            f2Intm = numpy.mean(f2Int)
-
-            f1IntmR = numpy.mean(f1IntR)
-            f2IntmR = numpy.mean(f2IntR)
-
-            f1LSS = numpy.array(list(f1ExonL[-10:]) + list(f1IntR[:11])) + 1
-            f1RSS = numpy.array(list(f1IntR[-10:]) + list(f1ExonR[:11])) + 1
-
-            f2LSS = numpy.array(list(f2ExonL[-10:]) + list(f2IntR[:11])) + 1
-            f2RSS = numpy.array(list(f2IntR[-10:]) + list(f2ExonR[:11])) + 1
-
-            cosL = numpy.dot( f1LSS, f2LSS) / (EPS+numpy.linalg.norm(f1LSS) * numpy.linalg.norm(f2LSS))
-            cosR = numpy.dot( f1RSS, f2RSS) / (EPS+numpy.linalg.norm(f1RSS) * numpy.linalg.norm(f2RSS))
-
-            f1exon = 0.5 * ( numpy.mean(f1ExonL) + numpy.mean(f1ExonR) )
-            f2exon = 0.5 * ( numpy.mean(f2ExonL) + numpy.mean(f2ExonR) )
-
-            tested = True
-            # if ambiguity exists from antisense gene, don't test!
-            for os, oe in gene.overlap:
-                if min(oe, er) - max(sr, os) > 0.25*(er-sr+1):
-                    tested = False
-                    break
-            f1Coverage = numpy.sum(f1IntR >= 1 )/float(len(f1IntR))
-            f2Coverage = numpy.sum(f2IntR >= 1 )/float(len(f2IntR))
-            #if numpy.sum(f1LSS > 0 ) / float(len(f1LSS)) < 1 or numpy.sum(f1RSS > 0 ) / float(len(f1RSS)) < 1 or \
-            #   numpy.sum(f2LSS > 0 ) / float(len(f2LSS)) < 1 or numpy.sum(f2RSS > 0 ) / float(len(f2RSS)) < 1:
-            #    tested = False
-            #if numpy.sum(f1LSS) == 0 or numpy.sum(f1RSS) == 0 or numpy.sum(f2LSS) == 0 or numpy.sum(f2RSS) == 0:
-            #    tested = False
-#            if sum(irJcts1) < len(f1LNorm) or sum(irJcts2) < len(f2LNorm):
-#                tested = False
-            if max(f1Coverage, f2Coverage) < nspace.coverage:
-                tested = False
-            # check if gene is DE and if sufficient read
-            # depth exists in the lower-expressed condition
-            if tested:
-                if gene.f1Norm < gene.f2Norm:
-#                    if f2IntmR == 0 and (f2exon+EPS) * min(1.0, f1IntmR / (f1exon+EPS) ) < 1.0/len(f1Int):
-#                        tested = False
-                    if f2Coverage < f1Coverage:# and (f2exon+EPS) * min(1.0, f1IntmR / (f1exon+EPS) ) < 1.0/len(f1Int):
-                        tested = False
-
-                elif gene.f2Norm < gene.f1Norm:
-#                    if f1IntmR == 0 and (f1exon+EPS)* min(1.0, f2IntmR / (f2exon+EPS) ) < 1.0/len(f2Int):
-#                        tested = False
-                    if f1Coverage < f2Coverage: # and (f1exon+EPS)* min(1.0, f2IntmR / (f2exon+EPS) ) < 1.0/len(f2Int):
-                        tested = False
-
-            if not tested:
-                IRTested.append(False)
-                IRFC.append(None)
-                IRfc.append(None)
-                IRexp.append(None)
-                IRstat.append(None)
-
-
-            else:
-                IRTested.append(True)
-                # compute numerators for each value of a
-                numer = [numpy.log2( 2**a + f1Intm * f1Norm )
-                         for a in aVals ]
-
-                # compute denominators for each value of a
-                denom = [numpy.log2( 2**a + f2Intm * f2Norm )
-                         for a in aVals ]
-
-                IRfc.append( (numpy.log2(f1Intm * f1Norm+EPS)) -  \
-                                  (numpy.log2(f2Intm * f2Norm+EPS)))
-
-                IRexp.append(0.5 * (numpy.log2(f1Intm * f1Norm+EPS)
-                                     + numpy.log2(f2Intm *f2Norm+EPS)))
-
-
-                IRFC.append( [(numer[i] - denom[i]) / (cosL + cosR) \
-                                   for i in range(len(numer))])
-
-                IRstat.append( [ (((numer[i] - denom[i]) * numpy.log2(e-s+1)) / (cosL + cosR))#/gene.serr \
-                                  for i in range(len(numer))])
-
-
-
-        if IRTested.count(True) > 0:
-            test_status.put((gene.gid, True, IRexp, IRfc, IRTested, IRstat, IRArat1, IRArat2, IRRrat1, IRRrat2))
-        else:
-            test_status.put((gene.gid, False))
-
-
-def overlap(start, stop, start2, stop2):
-    if start==start2 or stop==stop2:
-        return True
-    if start2 >= start and start2 <= stop:
-        return True
-    if start >= start2 and start <= stop2:
-        return True
-    if start <= start2 and stop2 <= stop:
-        return True
-    if start2 <= start and stop <= stop2:
-        return True
-    return False
-
-def get_weight( start, stop, gene, wts):
-    retn = [ ]
-    for i, exon in enumerate(gene.exons):
-        start2, stop2 = exon
-        if overlap( start, stop, start2, stop2 ):
-            retn.append(wts[i])
-    return numpy.mean(retn)
-
-def testIR(geneRecords, aVals, nspace):
-    """Hypothesis testing using Z-scores of
-    modified $\\log FC$ statisitc
-    """
-    #compute Z-score distribution parameters
-    for aidx in range(len(aVals)):
-        X = list(chain.from_iterable([ numpy.array([geneRecords[i].IRstat[t][aidx]\
-                                                    for t in range(len(geneRecords[i].IRstat)) \
-                                                    if geneRecords[i].IRTested[t] and geneRecords[i].IRGTested]) \
-                                       for i in range(len(geneRecords)) if geneRecords[i].IRGTested]) )
-        if not X:
-            continue
-        mu = numpy.mean(X)
-        #mu = numpy.median(X)
-
-        sigma = float(numpy.std(X))
-        if sigma == 0.0:
-            raise ValueError(
-                "Cannot compute Z-scores for zero-variance IR statistic population "
-                f"(tested_events={len(X)}, pseudocount={aVals[aidx]})."
-            )
-
-        pvals = [ ]
-        N = len(geneRecords)
-        # Assign z-scores and pvalues
-        for gene in geneRecords:
-            if not gene.IRGTested: continue
-            for i in range( len( gene.IRTested)):
-                if gene.IRTested[i]:
-                    z = zscore(gene.IRstat[i][aidx], mu, sigma)
-                    gene.IRZ[i].append( z )
-                    gene.IRPvals[i].append(min(1.0,2*sNorm.cdf( -abs(z), loc=0, scale=1.0)))
-                    pvals.append(gene.IRPvals[i][-1])
-                else:
-                    gene.IRZ[i].append(0)
-                    gene.IRPvals[i].append(2)
-        assert len(pvals) == len(X)
-        if nspace.multTest == 'BH':
-            qvals = bh(pvals)
-        elif nspace.multTest == 'BF':
-            qvals = bonferroni(pvals)
-        elif nspace.multTest == 'QV':
-            qvals = qvalues(pvals)[0]
-
-        i = 0
-        for gene in geneRecords:
-            if not gene.IRGTested: continue
-            ci = 0
-            tested = gene.IRTested.count(True)
-            for idx in range(len(gene.introns)):
-                if gene.IRTested[idx]:
-                    gene.IRQvals[idx].append(qvals[i+ci])
-                    ci += 1
-                else:
-                    gene.IRQvals[idx].append(2)
-            i = i + tested
-
-
-def computeIRStatistics(geneRecords, nspace, validChroms, f1LNorm, f2LNorm):
-    """Compute SE statistics
-
-    Parameters
-    ----------
-    geneRecords : list
-                  List of iDiffIR.IntronModel.IntronModel objects to
-                  process.
-    nspace : argparse.ArgumentParser
-            Command line arguments for **idiffir.py**
-    validChroms : set
-                  Set of valid chromosomes to test. All depth files
-                  contain them.
-    f1Norm : list
-             List of effective library size norm scaling values for
-             factor 1
-    f2Norm : list
-             List of effective library size norm scaling values for
-             factor 2
-
-    """
-    indicator = ProgressIndicator(10000, verbose=nspace.verbose)
-    exonExp = [ ] # list of exonic expression across all genes
-    intronExp = [ ] # list of exonic expression across all genes
-    if nspace.verbose:
-        sys.stderr.write('Computing differential splicing scores...\n')
-
-    aVals = range(nspace.krange[0], nspace.krange[1]+1)
-    geneStatus = { }
-
-    # parallel/serial execution via managed worker pool with failure propagation
-    tasks = [
-        (gene, nspace, f1LNorm, f2LNorm)
-        for gene in geneRecords
-        if gene.chrom in validChroms
+    evals = [
+        _evaluate_intron_event(
+            gene=gene,
+            idx=k,
+            f1_depths=f1_depths,
+            f2_depths=f2_depths,
+            f1_juncs=f1_juncs,
+            f2_juncs=f2_juncs,
+            all_jcts=all_jcts,
+            f1_lnorm=f1_lnorm,
+            f2_lnorm=f2_lnorm,
+            f1_expr=f1_expr,
+            f2_expr=f2_expr,
+            a_vals=a_vals,
+            coverage_thresh=nspace.coverage,
+        )
+        for k in range(len(gene.introns))
     ]
-    results = execute_tasks(
+    reasons = [item.reason for item in evals]
+    any_tested = any(item.tested for item in evals)
+    return _IRGeneWorkerOutcome(
+        gene_id=gene.gid,
+        tested=any_tested,
+        gene_status_reason="tested" if any_tested else "no_eligible_introns",
+        event_status_reasons=reasons,
+        serr=serr,
+        f1_norm=f1_norm,
+        f2_norm=f2_norm,
+        f1_exp=f1_exp,
+        f2_exp=f2_exp,
+        gene_exp=gene.geneExp,
+        ir_exp=[item.ir_exp for item in evals],
+        ir_fc=[item.ir_fc for item in evals],
+        ir_tested=[item.tested for item in evals],
+        ir_stat=[item.ir_stat for item in evals],
+        ir_arat1=[item.ir_arat1 for item in evals],
+        ir_arat2=[item.ir_arat2 for item in evals],
+        ir_rrat1=[item.ir_rrat1 for item in evals],
+        ir_rrat2=[item.ir_rrat2 for item in evals],
+    )
+
+
+def _evaluate_se_event(
+    gene: ExonModel,
+    event: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
+    f1_depths: DepthArray,
+    f2_depths: DepthArray,
+    f1_lnorm: Sequence[float],
+    f2_lnorm: Sequence[float],
+    a_vals: range,
+    coverage_thresh: float,
+    dexp_thresh: float,
+) -> _SingleSEEval:
+    left_exon, skipped_exon, right_exon = event
+    ls, le = left_exon
+    s, e = skipped_exon
+    e += 1
+    rs, re = right_exon
+    if ls + 1 >= le or s + 1 >= e or rs + 1 >= re:
+        return _SingleSEEval(False, "invalid_flanking_span", None, None, None)
+
+    f1_se = numpy.array([f1_depths[i][s:e] * f1_lnorm[i] for i in range(len(f1_lnorm))]).mean(0)
+    f2_se = numpy.array([f2_depths[i][s:e] * f2_lnorm[i] for i in range(len(f2_lnorm))]).mean(0)
+    f1_se_r = numpy.array(
+        [(f1_depths[i][s:e] - 1) * f1_lnorm[i] for i in range(len(f1_lnorm))]
+    ).mean(0)
+    f2_se_r = numpy.array(
+        [(f2_depths[i][s:e] - 1) * f2_lnorm[i] for i in range(len(f2_lnorm))]
+    ).mean(0)
+    f1_exon_l = numpy.array([f1_depths[i][ls:le] * f1_lnorm[i] for i in range(len(f1_lnorm))]).mean(
+        0
+    )
+    f1_exon_r = numpy.array([f1_depths[i][rs:re] * f1_lnorm[i] for i in range(len(f1_lnorm))]).mean(
+        0
+    )
+    f2_exon_l = numpy.array([f2_depths[i][ls:le] * f2_lnorm[i] for i in range(len(f2_lnorm))]).mean(
+        0
+    )
+    f2_exon_r = numpy.array([f2_depths[i][rs:re] * f2_lnorm[i] for i in range(len(f2_lnorm))]).mean(
+        0
+    )
+
+    if len(f1_se) == 0:
+        return _SingleSEEval(False, "empty_se_span", None, None, None)
+
+    f1_se_m = float(numpy.mean(f1_se))
+    f2_se_m = float(numpy.mean(f2_se))
+    f1_lss = numpy.asarray(list(f1_exon_l[-10:]) + list(f1_se[:11]), dtype=numpy.float64)
+    f1_rss = numpy.asarray(list(f1_se[-10:]) + list(f1_exon_r[:11]), dtype=numpy.float64)
+    f2_lss = numpy.asarray(list(f2_exon_l[-10:]) + list(f2_se[:11]), dtype=numpy.float64)
+    f2_rss = numpy.asarray(list(f2_se[-10:]) + list(f2_exon_r[:11]), dtype=numpy.float64)
+    f1_cov = float(numpy.sum(f1_se_r > 0)) / float(len(f1_se_r))
+    f2_cov = float(numpy.sum(f2_se_r > 0)) / float(len(f2_se_r))
+
+    if f1_cov < coverage_thresh and f2_cov < coverage_thresh:
+        return _SingleSEEval(False, "below_coverage_threshold", None, None, None)
+
+    if gene.f1Norm < gene.f2Norm and (
+        max(gene.f1Norm, gene.f2Norm) > dexp_thresh
+        or float(numpy.sum(f2_lss > 1)) / float(len(f2_lss)) < 1.0
+        or float(numpy.sum(f2_rss > 1)) / float(len(f2_rss)) < 1.0
+    ):
+        return _SingleSEEval(False, "asymmetric_de_boundary_filter", None, None, None)
+    if gene.f2Norm < gene.f1Norm and (
+        max(gene.f1Norm, gene.f2Norm) > dexp_thresh
+        or float(numpy.sum(f1_lss > 1)) / float(len(f1_lss)) < 1.0
+        or float(numpy.sum(f1_rss > 1)) / float(len(f1_rss)) < 1.0
+    ):
+        return _SingleSEEval(False, "asymmetric_de_boundary_filter", None, None, None)
+
+    numer = [float(numpy.log2(2**a + f1_se_m * gene.f1Norm)) for a in a_vals]
+    denom = [float(numpy.log2(2**a + f2_se_m * gene.f2Norm)) for a in a_vals]
+    se_fc = float(numpy.log2(f1_se_m * gene.f1Norm + EPS)) - float(
+        numpy.log2(f2_se_m * gene.f2Norm + EPS)
+    )
+    se_exp = 0.5 * (
+        float(numpy.log2(f1_se_m * gene.f1Norm + EPS))
+        + float(numpy.log2(f2_se_m * gene.f2Norm + EPS))
+    )
+    se_stat = [(numer[i] - denom[i]) / gene.serr for i in range(len(numer))]
+    return _SingleSEEval(True, "tested", se_exp, se_fc, se_stat)
+
+
+def _compute_single_gene_se(
+    task: tuple[ExonModel, StatNamespace, Sequence[float], Sequence[float]],
+) -> _SEGeneWorkerOutcome:
+    """Execute SE statistics for one ``(gene, nspace, f1LNorm, f2LNorm)`` tuple."""
+    gene, nspace, f1_lnorm, f2_lnorm = task
+    f1_depths, f2_depths, _f1_juncs, _f2_juncs = getDepthsFromBamfiles(
+        gene, nspace.factor1bamfiles, nspace.factor2bamfiles
+    )
+    se_nodes = gene.flavorDict.get("SE", [])
+    a_vals = range(nspace.krange[0], nspace.krange[1] + 1)
+
+    if not se_nodes:
+        return _SEGeneWorkerOutcome(gene.gid, False, "gene_no_se_events", [])
+    if float(numpy.sum(f1_depths.mean(0))) == 0.0 or float(numpy.sum(f2_depths.mean(0))) == 0.0:
+        return _SEGeneWorkerOutcome(
+            gene.gid,
+            False,
+            "zero_condition_expression",
+            ["zero_condition_expression"] * len(se_nodes),
+        )
+
+    f1_depths = f1_depths + 1
+    f2_depths = f2_depths + 1
+    serr, f1_norm, f2_norm, f1_exp, f2_exp, _f1_cr, _f2_cr, _fc = computeSE(
+        gene, f1_depths, f2_depths, f1_lnorm, f2_lnorm
+    )
+    gene.serr = serr
+    gene.f1Norm = f1_norm
+    gene.f2Norm = f2_norm
+    gene.f1exp = f1_exp
+    gene.f2exp = f2_exp
+
+    evals = [
+        _evaluate_se_event(
+            gene=gene,
+            event=event,
+            f1_depths=f1_depths,
+            f2_depths=f2_depths,
+            f1_lnorm=f1_lnorm,
+            f2_lnorm=f2_lnorm,
+            a_vals=a_vals,
+            coverage_thresh=nspace.coverage,
+            dexp_thresh=nspace.dexpThresh,
+        )
+        for event in se_nodes
+    ]
+    any_tested = any(item.tested for item in evals)
+    return _SEGeneWorkerOutcome(
+        gene_id=gene.gid,
+        tested=any_tested,
+        gene_status_reason="tested" if any_tested else "no_eligible_se_events",
+        event_status_reasons=[item.reason for item in evals],
+        serr=serr,
+        f1_norm=f1_norm,
+        f2_norm=f2_norm,
+        f1_exp=f1_exp,
+        f2_exp=f2_exp,
+        gene_exp=gene.geneExp,
+        se_exp=[item.se_exp for item in evals],
+        se_fc=[item.se_fc for item in evals],
+        se_tested=[item.tested for item in evals],
+        se_stat=[item.se_stat for item in evals],
+    )
+
+
+def _adjust_pvalues(pvals: Sequence[float], mult_test: str) -> list[float]:
+    if mult_test == "BH":
+        return bh(pvals)
+    if mult_test == "BF":
+        return bonferroni(pvals)
+    if mult_test == "QV":
+        return qvalues(pvals)[0]
+    raise ValueError(f"Unsupported multiple testing adjustment method: '{mult_test}'")
+
+
+def _score_population_for_pseudocount(
+    tested_flags: list[list[bool]],
+    stat_matrix: list[list[list[float] | None]],
+    z_out: list[list[list[float]]],
+    p_out: list[list[list[float]]],
+    q_out: list[list[list[float]]],
+    *,
+    aidx: int,
+    pseudocount: int,
+    mult_test: str,
+    label: str,
+) -> None:
+    values = [
+        float(stat_vec[aidx])
+        for flags, stats in zip(tested_flags, stat_matrix, strict=True)
+        for is_tested, stat_vec in zip(flags, stats, strict=True)
+        if is_tested and stat_vec is not None
+    ]
+    if not values:
+        return
+    mu = float(numpy.mean(values))
+    sigma = float(numpy.std(values))
+    if sigma == 0.0:
+        raise ValueError(
+            f"Cannot compute Z-scores for zero-variance {label} statistic population "
+            f"(tested_events={len(values)}, pseudocount={pseudocount})."
+        )
+
+    pvals: list[float] = []
+    for g_idx, (flags, stats) in enumerate(zip(tested_flags, stat_matrix, strict=True)):
+        for e_idx, (is_tested, stat_vec) in enumerate(zip(flags, stats, strict=True)):
+            if is_tested and stat_vec is not None:
+                z_val = zscore(stat_vec[aidx], mu, sigma)
+                pval = min(1.0, float(2.0 * sNorm.cdf(-abs(z_val), loc=0.0, scale=1.0)))
+                z_out[g_idx][e_idx].append(z_val)
+                p_out[g_idx][e_idx].append(pval)
+                pvals.append(pval)
+            else:
+                z_out[g_idx][e_idx].append(0.0)
+                p_out[g_idx][e_idx].append(2.0)
+
+    qvals = _adjust_pvalues(pvals, mult_test)
+    cursor = 0
+    for g_idx, flags in enumerate(tested_flags):
+        for e_idx, is_tested in enumerate(flags):
+            if is_tested:
+                q_out[g_idx][e_idx].append(qvals[cursor])
+                cursor += 1
+            else:
+                q_out[g_idx][e_idx].append(2.0)
+
+
+def testIR(geneRecords: Sequence[IntronModel], aVals: Sequence[int], nspace: StatNamespace) -> None:
+    """Hypothesis testing using Z-scores of the modified log-fold-change IR statistic."""
+    tested_genes = [gene for gene in geneRecords if gene.IRGTested]
+    for aidx, pseudocount in enumerate(aVals):
+        _score_population_for_pseudocount(
+            [g.IRTested for g in tested_genes],
+            [g.IRstat for g in tested_genes],
+            [g.IRZ for g in tested_genes],
+            [g.IRPvals for g in tested_genes],
+            [g.IRQvals for g in tested_genes],
+            aidx=aidx,
+            pseudocount=pseudocount,
+            mult_test=nspace.multTest,
+            label="IR",
+        )
+
+
+def computeIRStatistics(
+    geneRecords: Sequence[IntronModel],
+    nspace: StatNamespace,
+    validChroms: set[str] | frozenset[str],
+    f1LNorm: Sequence[float],
+    f2LNorm: Sequence[float],
+) -> None:
+    """Compute differential intron-retention statistics across all valid genes."""
+    if nspace.verbose:
+        sys.stderr.write("Computing differential splicing scores...\n")
+
+    a_vals = list(range(nspace.krange[0], nspace.krange[1] + 1))
+    tasks = [(gene, nspace, f1LNorm, f2LNorm) for gene in geneRecords if gene.chrom in validChroms]
+    outcomes = execute_tasks(
         _compute_single_gene_ir,
         tasks,
         procs=nspace.procs,
-        on_result=lambda _result: indicator.update(),
         task_label="compute_ir_statistics",
     )
-    for result in results:
-        if len(result) > 2:
-            geneStatus[result[0]] = result[2:]
+    by_gid = {outcome.gene_id: outcome for outcome in outcomes}
 
     for gene in geneRecords:
-        if gene.gid in geneStatus:
-            (
-                gene.IRexp,
-                gene.IRfc,
-                gene.IRTested,
-                gene.IRstat,
-                gene.IRArat1,
-                gene.IRArat2,
-                gene.IRRrat1,
-                gene.IRRrat2,
-            ) = geneStatus[gene.gid]
+        outcome = by_gid.get(gene.gid)
+        if outcome is None:
+            gene.IRGTested = False
+            gene.ir_gene_status_reason = "chrom_not_in_valid_bams"
+            gene.ir_event_status_reasons = ["chrom_not_in_valid_bams"] * len(gene.introns)
+            continue
+
+        gene.serr = outcome.serr
+        gene.f1Norm = outcome.f1_norm
+        gene.f2Norm = outcome.f2_norm
+        gene.f1exp = outcome.f1_exp
+        gene.f2exp = outcome.f2_exp
+        gene.geneExp = outcome.gene_exp
+        gene.ir_gene_status_reason = outcome.gene_status_reason
+        gene.ir_event_status_reasons = list(outcome.event_status_reasons)
+
+        if outcome.tested and outcome.ir_tested is not None:
+            gene.IRexp = list(outcome.ir_exp or [])
+            gene.IRfc = list(outcome.ir_fc or [])
+            gene.IRTested = list(outcome.ir_tested)
+            gene.IRstat = list(outcome.ir_stat or [])
+            gene.IRArat1 = list(outcome.ir_arat1 or [])
+            gene.IRArat2 = list(outcome.ir_arat2 or [])
+            gene.IRRrat1 = list(outcome.ir_rrat1 or [])
+            gene.IRRrat2 = list(outcome.ir_rrat2 or [])
             gene.IRGTested = True
-            gene.IRQvals = [list() for _ in gene.introns]
-            gene.IRZ = [list() for _ in gene.introns]
-            gene.IRPvals = [list() for _ in gene.introns]
+            gene.IRQvals = [[] for _ in gene.introns]
+            gene.IRZ = [[] for _ in gene.introns]
+            gene.IRPvals = [[] for _ in gene.introns]
         else:
             gene.IRGTested = False
+            if outcome.ir_arat1 is not None:
+                gene.IRArat1 = list(outcome.ir_arat1)
+                gene.IRArat2 = list(outcome.ir_arat2 or [])
+                gene.IRRrat1 = list(outcome.ir_rrat1 or [])
+                gene.IRRrat2 = list(outcome.ir_rrat2 or [])
 
-    indicator.finish()
-    testIR(geneRecords, aVals, nspace)
-
-
-def procGeneStatsSE( tasks, test_status):
-    """Compute exon skipping statistics for gene
-
-    Compute exon skipping statistics for all SEs in gene
-    by calculating the adjusted :math:`\\log`-fold change
-    statistic.  This function can be run in parallel or
-    serial.
-
-    See Also
-    --------
-    computeSEStatistics : Wrapper function
-    getReadDepths : Get read depths from bamfiles
-
-    Parameters
-    ----------
-    gene : iDiffIR.IntronModel.IntronModel
-           Gene to compute SE statistics
-    nspace : argparse.ArgumentParser
-             Command line arguments from **idiffir.py**
-    f1LNorm, f2LNorm : list
-                       Contains library size normalization
-                       scalars of type float
-    Returns
-    -------
-    status : bool
-             True if gene has tested SE events
-    gene : Reference to gene object
-
-    """
-    for gene, nspace, f1LNorm, f2LNorm in iter(tasks.get, 'STOP'):
-        f1Depths, f2Depths, f1Juncs, f2Juncs =  getDepthsFromBamfiles( gene,
-                                                                       nspace.factor1bamfiles,
-                                                                       nspace.factor2bamfiles
-                                                                   )
-        SEnodes = gene.flavorDict['SE']
-        aVals = range(nspace.krange[0], nspace.krange[1]+1)
-        # nothing to test
-        # .. todo:: change to search for undetected splice juntions
-        #           if requested
-        if not SEnodes:
-            test_status.put((gene.gid, False))
-            continue
-        # filter genes with no expression
-        if numpy.sum( numpy.array(f1Depths).mean(0) ) == 0 or \
-                numpy.sum( numpy.array(f2Depths).mean(0) ) == 0:
-            test_status.put((gene.gid, False))
-            continue
-
-        # create stats arrays for each
-        # SE event
-        nSEs = len(SEnodes)
-        SEFC = [ ]
-        SEfc = [ ]
-        SEexp = [ ]
-        SEserrs = []
-        SEstat = []
-        SETested = [ ]
-        f1Depths += 1
-        f2Depths += 1
-        serr, f1Norm,f2Norm, f1exp, f2exp, f1expr, f2expr, fc = computeSE( gene, f1Depths,
-                                                                           f2Depths, f1LNorm,
-                                                                           f2LNorm)
-        gene.serr = serr
-        gene.f1Norm = f1Norm
-        gene.f2Norm = f2Norm
-
-        # iterate through each event
-        for k,event  in enumerate(SEnodes):
-            l,se,r = event
-            ls, le = l
-            s, e = se
-            e += 1
-            rs, re = r
-            if ls+1 >= le or s+1 >= e or rs +1 >= re:
-                SETested.append(False)
-                SEFC.append(None)
-                SEfc.append(None)
-                SEexp.append(None)
-                SEstat.append(None)
-                continue
-            if False:#biasAdj:
-                f1SE = numpy.array([f1ExpV[i][(s):(e)] * f1LNorm[i] * get_weight(s,e,gene,f1ExonWts[i])\
-                                        for i in range(len(f1LNorm))]).mean(0)
-                f2SE = numpy.array([f2ExpV[i][(s):(e)] * f2LNorm[i] * get_weight(s,e,gene,f2ExonWts[i])\
-                                        for i in range(len(f2LNorm))]).mean(0)
-            else:
-                f1SE = numpy.array([f1Depths[i][s:e] * f1LNorm[i]\
-                                        for i in range(len(f1LNorm))]).mean(0)
-                f2SE = numpy.array([f2Depths[i][s:e] * f2LNorm[i]\
-                                        for i in range(len(f2LNorm))]).mean(0)
-
-                f1SER = numpy.array([(f1Depths[i][s:e]-1) * f1LNorm[i]\
-                                        for i in range(len(f1LNorm))]).mean(0)
-                f2SER = numpy.array([(f2Depths[i][s:e]-1) * f2LNorm[i]\
-                                        for i in range(len(f2LNorm))]).mean(0)
-            if False:#biasAdj:
-                f1ExonL = numpy.array([f1ExpV[i][ls:le]*f1LNorm[i]*get_weight( ls, le, f1ExonWts[i]) \
-                                           for i in range(len(f1LNorm))]).mean(0)
-                f1ExonR = numpy.array([f1ExpV[i][rs:re]*f1LNorm[i]*get_weight( rs, re, f1ExonWts[i]) \
-                                           for i in range(len(f1LNorm))]).mean(0)
-                f2ExonL = numpy.array([f2ExpV[i][ls:le]*f2LNorm[i]*get_weight( ls, le, f2ExonWts[i]) \
-                                           for i in range(len(f2LNorm))]).mean(0)
-                f2ExonR = numpy.array([f2ExpV[i][rs:re]*f2LNorm[i]*get_weight( rs, re, f2ExonWts[i]) \
-                                           for i in range(len(f2LNorm))]).mean(0)
-            else:
-                f1ExonL = numpy.array([f1Depths[i][ls:le]*f1LNorm[i] \
-                                           for i in range(len(f1LNorm))]).mean(0)
-                f1ExonR = numpy.array([f1Depths[i][rs:re]*f1LNorm[i] \
-                                           for i in range(len(f1LNorm))]).mean(0)
-                f2ExonL = numpy.array([f2Depths[i][ls:le]*f2LNorm[i] \
-                                           for i in range(len(f2LNorm))]).mean(0)
-                f2ExonR = numpy.array([f2Depths[i][rs:re]*f2LNorm[i] \
-                                           for i in range(len(f2LNorm))]).mean(0)
-
-            tested = True
-            if len(f1SE) == 0 :
-                tested = False
-                f1SEm = EPS
-                f2SEm = EPS
-            else:
-                f1SEm = numpy.mean(f1SE)
-                f2SEm = numpy.mean(f2SE)
-
-            if tested:
-                f1LSS = numpy.array(list(f1ExonL[-10:]) + list(f1SE[:11]))
-                f1RSS = numpy.array(list(f1SE[-10:]) + list(f1ExonR[:11]))
-
-                f2LSS = numpy.array(list(f2ExonL[-10:]) + list(f2SE[:11]))
-                f2RSS = numpy.array(list(f2SE[-10:]) + list(f2ExonR[:11]))
-
-                cosL = numpy.dot( f1LSS, f2LSS) / (EPS+numpy.linalg.norm(f1LSS) * numpy.linalg.norm(f2LSS))
-                cosR = numpy.dot( f1RSS, f2RSS) / (EPS+numpy.linalg.norm(f1RSS) * numpy.linalg.norm(f2RSS))
-
-                f1exon = 0.5 * ( numpy.mean(f1ExonL) + numpy.mean(f1ExonR) )
-                f2exon = 0.5 * ( numpy.mean(f2ExonL) + numpy.mean(f2ExonR) )
-
-                f1Coverage = numpy.sum(f1SER > 0 )/float(len(f1SER))
-                f2Coverage = numpy.sum(f2SER > 0 )/float(len(f2SER))
-
-                # check if event has read coverage
-                if f1Coverage < nspace.coverage and f2Coverage < nspace.coverage:
-                    tested = False
-
-            # check if gene is DE and if sufficient read
-            # depth exists in the lower-expressed condition
-            if tested:
-                if gene.f1Norm < gene.f2Norm:
-                    if  max(f1Norm, f2Norm) > nspace.dexpThresh or \
-                        numpy.sum(f2LSS > 1 ) / float(len(f2LSS)) < 1 or \
-                        numpy.sum(f2RSS > 1 ) / float(len(f2RSS)) < 1:
-                        tested = False
-                    if f1SEm > f2SEm * f2Norm and f2SEm == 0 and (f2exon+EPS) * min(1.0, f1SEm / (f1exon+EPS) ) < 1.0/len(f1SE):
-
-                        tested = False
-
-                elif gene.f2Norm < gene.f1Norm:
-                    if  max(f1Norm, f2Norm) > nspace.dexpThresh or \
-                        numpy.sum(f1LSS > 1 ) / float(len(f1LSS)) < 1 or \
-                        numpy.sum(f1RSS > 1 ) / float(len(f1RSS)) < 1:
-                        tested = False
-
-                    if f2SEm > f1SEm * f1Norm and f1SEm == 0 and (f1exon+EPS)* min(1.0, f2SEm / (f2exon+EPS) ) < 1.0/len(f2SE):
-                        tested = False
-
-            if not tested:
-                SETested.append(False)
-                SEFC.append(None)
-                SEfc.append(None)
-                SEexp.append(None)
-                SEstat.append(None)
-            else:
-                SETested.append(True)
-                numer = [numpy.log2( 2**a + f1SEm * f1Norm  ) \
-                             for a in aVals ]
-                denom = [numpy.log2( 2**a + f2SEm * f2Norm ) \
-                             for a in aVals ]
+    testIR(geneRecords, a_vals, nspace)
 
 
-                SEfc.append( (numpy.log2(f1SEm * f1Norm+EPS)) -  \
-                                  (numpy.log2(f2SEm * f2Norm+EPS)))
-                SEexp.append(0.5 * (numpy.log2(f1SEm * f1Norm+EPS)\
-                                         + numpy.log2(f2SEm *\
-                                                          f2Norm+EPS)))
+def testSE(geneRecords: Sequence[ExonModel], aVals: Sequence[int], nspace: StatNamespace) -> None:
+    """Hypothesis testing using Z-scores of the modified log-fold-change SE statistic."""
+    tested_genes = [gene for gene in geneRecords if gene.SEGTested]
+    for aidx, pseudocount in enumerate(aVals):
+        _score_population_for_pseudocount(
+            [g.SETested for g in tested_genes],
+            [g.SEstat for g in tested_genes],
+            [g.SEZ for g in tested_genes],
+            [g.SEPvals for g in tested_genes],
+            [g.SEQvals for g in tested_genes],
+            aidx=aidx,
+            pseudocount=pseudocount,
+            mult_test=nspace.multTest,
+            label="SE",
+        )
 
-                SEFC.append( [(numer[i] - denom[i]) \
-                                   for i in range(len(numer))])
 
-                SEstat.append( [ ( numer[i] - denom[i] ) / gene.serr \
-                                      for i in range(len(numer))])
-
-        if SETested.count(True) > 0:
-            test_status.put((gene.gid, True, SEexp, SEfc, SETested, SEstat))
-        else:
-            test_status.put((gene.gid, False))
-
-def testSE(geneRecords, aVals, nspace):
-    """Hypothesis testing using Z-scores of
-    modified $\\log FC$ statisitc
-    """
-    #compute Z-score distribution parameters
-    for aidx in range(len(aVals)):
-        X = list(chain.from_iterable([ numpy.array([geneRecords[i].SEstat[t][aidx]\
-                                                    for t in range(len(geneRecords[i].SEstat)) \
-                                                    if geneRecords[i].SETested[t] and geneRecords[i].SEGTested]) \
-                                       for i in range(len(geneRecords)) if geneRecords[i].SEGTested]) )
-        if not X:
-            continue
-        mu = numpy.mean(X)
-        sigma = float(numpy.std(X))
-        if sigma == 0.0:
-            raise ValueError(
-                "Cannot compute Z-scores for zero-variance SE statistic population "
-                f"(tested_events={len(X)}, pseudocount={aVals[aidx]})."
-            )
-        pvals = [ ]
-        N = len(geneRecords)
-        # Assign z-scores and pvalues
-        for gene in geneRecords:
-            if not gene.SEGTested: continue
-            for i in range( len( gene.SETested)):
-                if gene.SETested[i]:
-                    z = zscore(gene.SEstat[i][aidx], mu, sigma)
-                    gene.SEZ[i].append( z )
-                    gene.SEPvals[i].append(min(1.0,2*sNorm.cdf( -abs(z), loc=0, scale=1.0)))
-                    pvals.append(gene.SEPvals[i][-1])
-                else:
-                    gene.SEZ[i].append(0)
-                    gene.SEPvals[i].append(2)
-        assert len(pvals) == len(X)
-        if nspace.multTest == 'BH':
-            qvals = bh(pvals)
-        elif nspace.multTest == 'BF':
-            qvals = bonferroni(pvals)
-        elif nspace.multTest == 'QV':
-            qvals = qvalues(pvals)[0]
-
-        i = 0
-        for gene in geneRecords:
-            if not gene.SEGTested: continue
-            ci = 0
-            tested = gene.SETested.count(True)
-            for idx in range(len(gene.flavorDict['SE'])):
-                if gene.SETested[idx]:
-                    gene.SEQvals[idx].append(qvals[i+ci])
-                    ci += 1
-                else:
-                    gene.SEQvals[idx].append(2)
-            i = i + tested
-
-def computeSEStatistics(geneRecords, nspace, validChroms, f1LNorm, f2LNorm):
-    """Compute SE statistics
-
-    Parameters
-    ----------
-    geneRecords : list
-                  List of iDiffIR.IntronModel.IntronModel objects to
-                  process.
-    nspace : argparse.ArgumentParser
-            Command line arguments for **idiffir.py**
-    validChroms : set
-                  Set of valid chromosomes to test. All depth files
-                  contain them.
-    f1Norm : list
-             List of effective library size norm scaling values for
-             factor 1
-    f2Norm : list
-             List of effective library size norm scaling values for
-             factor 2
-
-    Returns
-    -------
-    testedGenes : list
-                  List of genes containing tested IR events
-    aVals : list
-            List of pseudo-count parameters, :math:`a`, used
-
-    """
-    indicator = ProgressIndicator(10000, verbose=nspace.verbose)
-    exonExp = [ ] # list of exonic expression across all genes
-    intronExp = [ ] # list of exonic expression across all genes
+def computeSEStatistics(
+    geneRecords: Sequence[ExonModel],
+    nspace: StatNamespace,
+    validChroms: set[str] | frozenset[str],
+    f1LNorm: Sequence[float],
+    f2LNorm: Sequence[float],
+) -> None:
+    """Compute differential exon-skipping statistics across all valid genes."""
     if nspace.verbose:
-        sys.stderr.write('Computing differential splicing scores...\n')
-    aVals = range(nspace.krange[0], nspace.krange[1] + 1)
-    geneStatus = {}
-    tasks = []
-    for gene in geneRecords:
-        if gene.chrom in validChroms:
-            tasks.append((gene, nspace, f1LNorm, f2LNorm))
-        else:
-            gene.SEGTested = False
+        sys.stderr.write("Computing differential splicing scores...\n")
 
-    results = execute_tasks(
+    a_vals = list(range(nspace.krange[0], nspace.krange[1] + 1))
+    tasks = [(gene, nspace, f1LNorm, f2LNorm) for gene in geneRecords if gene.chrom in validChroms]
+    outcomes = execute_tasks(
         _compute_single_gene_se,
         tasks,
         procs=nspace.procs,
-        on_result=lambda _result: indicator.update(),
         task_label="compute_se_statistics",
     )
-    for result in results:
-        if len(result) > 2:
-            geneStatus[result[0]] = result[2:]
+    by_gid = {outcome.gene_id: outcome for outcome in outcomes}
 
     for gene in geneRecords:
-        if gene.gid in geneStatus:
-            gene.SEexp, gene.SEfc, gene.SETested, gene.SEstat = geneStatus[gene.gid]
+        outcome = by_gid.get(gene.gid)
+        se_count = len(gene.flavorDict.get("SE", []))
+        if outcome is None:
+            gene.SEGTested = False
+            gene.se_gene_status_reason = "chrom_not_in_valid_bams"
+            gene.se_event_status_reasons = ["chrom_not_in_valid_bams"] * se_count
+            continue
+
+        gene.serr = outcome.serr
+        gene.f1Norm = outcome.f1_norm
+        gene.f2Norm = outcome.f2_norm
+        gene.f1exp = outcome.f1_exp
+        gene.f2exp = outcome.f2_exp
+        gene.geneExp = outcome.gene_exp
+        gene.se_gene_status_reason = outcome.gene_status_reason
+        gene.se_event_status_reasons = list(outcome.event_status_reasons)
+
+        if outcome.tested and outcome.se_tested is not None:
+            gene.SEexp = list(outcome.se_exp or [])
+            gene.SEfc = list(outcome.se_fc or [])
+            gene.SETested = list(outcome.se_tested)
+            gene.SEstat = list(outcome.se_stat or [])
             gene.SEGTested = True
-            gene.SEQvals = [list() for _ in gene.flavorDict["SE"]]
-            gene.SEZ = [list() for _ in gene.flavorDict["SE"]]
-            gene.SEPvals = [list() for _ in gene.flavorDict["SE"]]
+            gene.SEQvals = [[] for _ in gene.flavorDict.get("SE", [])]
+            gene.SEZ = [[] for _ in gene.flavorDict.get("SE", [])]
+            gene.SEPvals = [[] for _ in gene.flavorDict.get("SE", [])]
         else:
             gene.SEGTested = False
-    indicator.finish()
-    testSE(geneRecords, aVals, nspace)
+
+    testSE(geneRecords, a_vals, nspace)
 
 
-def geoStd( x ):
-    """
-    Compute geometric standard deviation
-    """
-    x = numpy.array(x)
-    gMean = gmean(x)
-    return 2**numpy.sqrt(numpy.sum(numpy.log2( x / gMean )**2 ) / len( x ) )
+def computeSE(
+    gene: IntronModel,
+    f1EV: DepthArray,
+    f2EV: DepthArray,
+    f1LNorm: Sequence[float],
+    f2LNorm: Sequence[float],
+) -> tuple[float, float, float, float, float, FloatArray, FloatArray, float]:
+    """Compute historical gene-wise geometric standard error and expression normalization."""
+    f1_exon_exp = [
+        [float((f1EV[i][s : (e + 1)] * f1LNorm[i]).mean()) + EPS for s, e in gene.exonsI]
+        for i in range(len(f1EV))
+    ]
+    f1_rep_exps = [float(numpy.mean(x)) for x in f1_exon_exp]
+    mexp1 = max(f1_rep_exps)
+    f1_rep_scales = [mexp1 / x for x in f1_rep_exps]
 
-def avg_two_variances(n1, n2, s1, s2, mu1, mu2):
-    """
-    Average two standard deviations
-    """
-    numer = n1**2*s1**2 + n2**2*s2**2 - n2*s1**2 - n2*s2**2 - \
-            n1*s2**2 - n1*s1**2 + n1*n2*s2**2 + n1*n2*s1**2  + n1*n2*(mu1-mu2)**2
-    denom = (n1+n2-1)*(n1+n2)
-    return numer / denom
-
-def computeSE_sensitive( gene, f1EV, f2EV, f1LNorm, f2LNorm):
-    """
-    Compute gene-wise standard error estimate
-    """
-    f1ExonExp = [ [f1EV[i][s:(e+1)]*f1LNorm[i] + EPS \
-                   for s,e in gene.exonsI] for i in range(len( f1EV))]
-    # collapse over replicates
-    F1C = numpy.array([ [(f1EV[i][s:(e+1)]*f1LNorm[i]).mean()+EPS \
-                                    for s,e in gene.exonsI] for i in range(len( f1EV))]).mean(0)
-
-    f2ExonExp = [ [f2EV[i][s:(e+1)]*f2LNorm[i] + EPS \
-                   for s,e in gene.exonsI] for i in range(len( f2EV))]
-
-    # collapse over replicates
-    F2C = numpy.array([ [(f2EV[i][s:(e+1)]*f2LNorm[i]).mean()+EPS \
-                                    for s,e in gene.exonsI] for i in range(len( f2EV))]).mean(0)
-
-    vars1 = numpy.array( [ geoStd( x ) for x in chain.from_iterable( f1ExonExp) ] )
-    vars2 = numpy.array( [ geoStd( x ) for x in chain.from_iterable( f2ExonExp) ] )
-
-    mu1 = numpy.array( [ gmean( x ) for x in chain.from_iterable( f1ExonExp) ] ).mean()
-    mu2 = numpy.array( [ gmean( x ) for x in chain.from_iterable( f2ExonExp) ] ).mean()
-
-    up = max(F1C.sum(), F2C.sum())
-    fc = numpy.log2(F1C.mean() / F2C.mean())
-    f1Exp = F1C.mean()
-    f2Exp = F2C.mean()
-
-    f1Norm = up / F1C.sum()
-    f2Norm = up / F2C.sum()
-
-    s1 = numpy.sqrt(numpy.array( [x**2 for x in vars1] ).sum() / len( vars1 ))
-    s2 = numpy.sqrt(numpy.array( [x**2 for x in vars2] ).sum() / len( vars2 ))
-
-    #return numpy.sqrt(0.5*(geostd1+geostd2) )
-    return numpy.sqrt( avg_two_variances(len(vars1), len(vars2), s1, s2, mu1, mu2) ), f1Norm, f2Norm, f1Exp, f2Exp, fc
-
-def computeSE( gene, f1EV, f2EV, f1LNorm, f2LNorm):
-    """
-    Compute gene-wise standard error estimate
-    """
-    f1ExonExp = [ [(f1EV[i][s:(e+1)]*f1LNorm[i]).mean()+EPS \
-                       for s,e in gene.exonsI] for i in range(len( f1EV))]
-    f1RepExps = [ numpy.mean(x) for x in f1ExonExp ]
-    mexp = max( f1RepExps )
-    f1RepExps = [ mexp/x for x in f1RepExps ]
-    # collapse over replicates
-    F1C = numpy.array([ [(f1EV[i][s:(e+1)]*f1LNorm[i]).mean() \
-                         for s,e in gene.exonsI] for i in range(len( f1EV))]).mean(0)+EPS
-
-    F1Cr = numpy.array([ numpy.array([numpy.median(f1EV[i][s:(e+1)]) \
-                          for s,e in gene.exonsI]).mean() for i in range(len( f1EV))]) + EPS
-
-    f2ExonExp = [ [(f2EV[i][s:(e+1)]*f2LNorm[i]).mean()+EPS \
-                       for s,e in gene.exonsI] for i in range(len( f2EV))]
-    f2RepExps = [ numpy.mean(x) for x in f2ExonExp ]
-    mexp = max( f2RepExps )
-    f2RepExps = [ mexp/x for x in f2RepExps ]
-
-    # collapse over replicates
-    F2C = numpy.array([ [(f2EV[i][s:(e+1)]*f2LNorm[i]).mean() \
-                         for s,e in gene.exonsI] for i in range(len( f2EV))]).mean(0)+EPS
-    F2Cr = numpy.array([ numpy.array([numpy.median(f2EV[i][s:(e+1)]) \
-                          for s,e in gene.exonsI]).mean() for i in range(len( f2EV))]) + EPS
-
-    F1 = numpy.array(
-        list(
-            chain.from_iterable(
-                [numpy.array(f1ExonExp[i]) * f1RepExps[i] for i in range(len(f1ExonExp))]
-            )
+    f1_c = (
+        numpy.array(
+            [
+                [float((f1EV[i][s : (e + 1)] * f1LNorm[i]).mean()) for s, e in gene.exonsI]
+                for i in range(len(f1EV))
+            ],
+            dtype=numpy.float64,
+        ).mean(0)
+        + EPS
+    )
+    f1_cr: FloatArray = (
+        numpy.array(
+            [
+                float(
+                    numpy.array(
+                        [float(numpy.median(f1EV[i][s : (e + 1)])) for s, e in gene.exonsI],
+                        dtype=numpy.float64,
+                    ).mean()
+                )
+                for i in range(len(f1EV))
+            ],
+            dtype=numpy.float64,
         )
-    ) + EPS
-    F2 = numpy.array(
-        list(
-            chain.from_iterable(
-                [numpy.array(f2ExonExp[i]) * f2RepExps[i] for i in range(len(f2ExonExp))]
-            )
+        + EPS
+    )
+
+    f2_exon_exp = [
+        [float((f2EV[i][s : (e + 1)] * f2LNorm[i]).mean()) + EPS for s, e in gene.exonsI]
+        for i in range(len(f2EV))
+    ]
+    f2_rep_exps = [float(numpy.mean(x)) for x in f2_exon_exp]
+    mexp2 = max(f2_rep_exps)
+    f2_rep_scales = [mexp2 / x for x in f2_rep_exps]
+
+    f2_c = (
+        numpy.array(
+            [
+                [float((f2EV[i][s : (e + 1)] * f2LNorm[i]).mean()) for s, e in gene.exonsI]
+                for i in range(len(f2EV))
+            ],
+            dtype=numpy.float64,
+        ).mean(0)
+        + EPS
+    )
+    f2_cr: FloatArray = (
+        numpy.array(
+            [
+                float(
+                    numpy.array(
+                        [float(numpy.median(f2EV[i][s : (e + 1)])) for s, e in gene.exonsI],
+                        dtype=numpy.float64,
+                    ).mean()
+                )
+                for i in range(len(f2EV))
+            ],
+            dtype=numpy.float64,
         )
-    ) + EPS
-    up = max(F1C.sum(), F2C.sum())
-    fc = numpy.log2(F1C.mean() / F2C.mean())
-    f1Exp = F1C.mean()
-    f2Exp = F2C.mean()
+        + EPS
+    )
 
-    f1Norm = up / F1C.sum()
-    f2Norm = up / F2C.sum()
-    geomean1 = gmean(F1)
-    geomean2 = gmean(F2)
-    gene.geneExp = numpy.mean([F1C.mean(), F2C.mean()])
-    geostd1 = 2**numpy.sqrt(numpy.sum(numpy.log2(F1/geomean1 )**2 ) / len( F1 ))
-    geostd2 = 2**numpy.sqrt(numpy.sum(numpy.log2(F2/geomean2 )**2 ) / len( F2 ))
+    f1_flat = (
+        numpy.array(
+            list(
+                chain.from_iterable(
+                    [
+                        numpy.array(f1_exon_exp[i], dtype=numpy.float64) * f1_rep_scales[i]
+                        for i in range(len(f1_exon_exp))
+                    ]
+                )
+            ),
+            dtype=numpy.float64,
+        )
+        + EPS
+    )
+    f2_flat = (
+        numpy.array(
+            list(
+                chain.from_iterable(
+                    [
+                        numpy.array(f2_exon_exp[i], dtype=numpy.float64) * f2_rep_scales[i]
+                        for i in range(len(f2_exon_exp))
+                    ]
+                )
+            ),
+            dtype=numpy.float64,
+        )
+        + EPS
+    )
 
-    #return numpy.sqrt(0.5*(geostd1**2+geostd2**2) ) * numpy.sqrt(2.0/(len(f1EV)+len(f2EV))), f1Norm, f2Norm
-    return numpy.sqrt(0.5*(geostd1**2+geostd2**2) ), f1Norm, f2Norm, f1Exp, f2Exp, F1Cr, F2Cr, fc
+    up = float(max(f1_c.sum(), f2_c.sum()))
+    fc = float(numpy.log2(f1_c.mean() / f2_c.mean()))
+    f1_exp = float(f1_c.mean())
+    f2_exp = float(f2_c.mean())
+    f1_norm = up / float(f1_c.sum())
+    f2_norm = up / float(f2_c.sum())
 
-
-
-
-def computeSE_old( gene, f1EV, f2EV, f1LNorm, f2LNorm):
-    """
-    Compute gene-wise standard error estimate
-    """
-    f1ExonExp = [ [(f1EV[i][s:(e+1)]*f1LNorm[i]).mean() \
-                       for s,e in gene.exonsI] for i in range(len( f1EV))]
-    # collapse over replicates
-    F1C = numpy.array([ [(f1EV[i][s:(e+1)]*f1LNorm[i]).mean() \
-                                    for s,e in gene.exonsI] for i in range(len( f1EV))]).mean(0)+EPS
-
-    f2ExonExp = [ [(f2EV[i][s:(e+1)]*f2LNorm[i]).mean() \
-                       for s,e in gene.exonsI] for i in range(len( f2EV))]
-    # collapse over replicates
-    F2C = numpy.array([ [(f2EV[i][s:(e+1)]*f2LNorm[i]).mean() \
-                                    for s,e in gene.exonsI] for i in range(len( f2EV))]).mean(0)+EPS
-
-    F1 = numpy.array(list(chain.from_iterable( [f1ExonExp[i] for i in range(len(f1ExonExp))]))) + EPS
-    F2 = numpy.array(list(chain.from_iterable( [f2ExonExp[i] for i in range(len(f2ExonExp))]))) + EPS
-    up = max(F1C.sum(), F2C.sum())
-    fc = numpy.log2(F1C.mean() / F2C.mean())
-    f1Exp = F1C.mean()
-    f2Exp = F2C.mean()
-
-    f1Norm = up / F1C.sum()
-    f2Norm = up / F2C.sum()
-    geomean1 = gmean(F1)
-    geomean2 = gmean(F2)
-    gene.geneExp = numpy.mean([F1C.mean(), F2C.mean()])
-    geostd1 = 2**numpy.sqrt(numpy.sum(numpy.log2(F1/geomean1 )**2 ) / len( F1 ))
-    geostd2 = 2**numpy.sqrt(numpy.sum(numpy.log2(F2/geomean2 )**2 ) / len( F2 ))
-
-    #return numpy.sqrt(0.5*(geostd1**2+geostd2**2) ) * numpy.sqrt(2.0/(len(f1EV)+len(f2EV))), f1Norm, f2Norm
-    return numpy.sqrt(0.5*(geostd1**2+geostd2**2) ), f1Norm, f2Norm, f1Exp, f2Exp, fc
+    geomean1 = float(gmean(f1_flat))
+    geomean2 = float(gmean(f2_flat))
+    gene.geneExp = float(numpy.mean([f1_exp, f2_exp]))
+    geostd1 = float(
+        2.0 ** numpy.sqrt(numpy.sum(numpy.log2(f1_flat / geomean1) ** 2) / len(f1_flat))
+    )
+    geostd2 = float(
+        2.0 ** numpy.sqrt(numpy.sum(numpy.log2(f2_flat / geomean2) ** 2) / len(f2_flat))
+    )
+    serr = float(numpy.sqrt(0.5 * (geostd1**2 + geostd2**2)))
+    return serr, f1_norm, f2_norm, f1_exp, f2_exp, f1_cr, f2_cr, fc
 
 
-def zscore( x, mu=0, sigma=1.0 ):
-    """Computes the z-score
-
-    """
-    return ( x - mu ) / float(sigma)
-
-
-if __name__ == "__main__":
-    raise RuntimeError("Supporting module only")
+def zscore(x: float, mu: float = 0.0, sigma: float = 1.0) -> float:
+    """Compute the standardized Z-score ``(x - mu) / sigma``."""
+    return (float(x) - float(mu)) / float(sigma)

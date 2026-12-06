@@ -1,4 +1,9 @@
-"""Build deterministic splice DAGs from annotations and alignment support."""
+"""Native NetworkX splice DAG construction for annotations and alignment support.
+
+This module replaces all legacy SpliceGrapher graph and converter objects with
+deterministic NetworkX directed acyclic graphs backed by :mod:`iDiffIR.annotation`
+and :mod:`pysam`.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +15,7 @@ from pathlib import Path
 import networkx as nx
 import pysam
 
-from iDiffIR.SpliceGrapher.formats.annotation_io import load_gene_models
+from iDiffIR.annotation import Gene, Strand, load_annotations
 
 
 class CigarOperation(IntEnum):
@@ -27,21 +32,29 @@ class CigarOperation(IntEnum):
     SEQUENCE_MISMATCH = 8
 
 
-REFERENCE_ADVANCING_OPS = {
-    CigarOperation.MATCH,
-    CigarOperation.DELETION,
-    CigarOperation.REFERENCE_SKIP,
-    CigarOperation.SEQUENCE_MATCH,
-    CigarOperation.SEQUENCE_MISMATCH,
-}
+REFERENCE_ADVANCING_OPS = frozenset(
+    {
+        CigarOperation.MATCH,
+        CigarOperation.DELETION,
+        CigarOperation.REFERENCE_SKIP,
+        CigarOperation.SEQUENCE_MATCH,
+        CigarOperation.SEQUENCE_MISMATCH,
+    }
+)
 
 NodeKey = tuple[str, int, int, str]
 IntronKey = tuple[str, str, str, int, int]
+Span = tuple[int, int]
 
 
 @dataclass
 class IntronSupport:
-    """Support metrics for one annotated intron span."""
+    """Support metrics for one candidate intron span.
+
+    ``gene_id`` and ``source`` are structured so future annotation-independent
+    candidate discovery can attach alignment-derived introns alongside annotated
+    ones without changing this container shape.
+    """
 
     chrom: str
     gene_id: str
@@ -53,6 +66,7 @@ class IntronSupport:
     annotation_support: int = 0
     junction_support: int = 0
     retained_support: int = 0
+    source: str = "annotated"
 
 
 @dataclass(frozen=True)
@@ -63,77 +77,251 @@ class SpliceGraphContext:
     introns: tuple[IntronSupport, ...]
 
 
+@dataclass(frozen=True)
+class GeneSpliceGraph:
+    """Per-gene NetworkX splice DAG with explicit exon nodes and intron edges.
+
+    Exon nodes are 1-based closed genomic intervals ``(start, end)``. Directed
+    edges follow transcription direction (increasing genomic order on ``+`` and
+    decreasing genomic order on ``-``).
+    """
+
+    gene_id: str
+    chrom: str
+    strand: Strand
+    graph: nx.DiGraph
+
+    @property
+    def minpos(self) -> int:
+        """Return minimum 1-based exon coordinate across the graph."""
+        nodes = self.nodes()
+        if not nodes:
+            raise ValueError(f"Splice graph for '{self.gene_id}' has no exon nodes.")
+        return min(start for start, _ in nodes)
+
+    @property
+    def maxpos(self) -> int:
+        """Return maximum 1-based exon coordinate across the graph."""
+        nodes = self.nodes()
+        if not nodes:
+            raise ValueError(f"Splice graph for '{self.gene_id}' has no exon nodes.")
+        return max(end for _, end in nodes)
+
+    def nodes(self) -> tuple[Span, ...]:
+        """Return sorted 1-based closed exon spans."""
+        spans: list[Span] = [(int(n[0]), int(n[1])) for n in self.graph.nodes]
+        spans.sort()
+        return tuple(spans)
+
+    def edge_spans(self) -> tuple[Span, ...]:
+        """Return sorted unique intron boundary pairs ``(left_exon_end, right_exon_start)``.
+
+        This matches the historical SpliceGraph ``Edge(parent, child)`` boundary
+        convention used by :mod:`iDiffIR.IntronModel`.
+        """
+        spans: set[Span] = set()
+        for u_node, v_node in self.graph.edges:
+            coords = sorted((int(u_node[0]), int(u_node[1]), int(v_node[0]), int(v_node[1])))
+            spans.add((coords[1], coords[2]))
+        return tuple(sorted(spans))
+
+    def roots(self) -> tuple[Span, ...]:
+        """Return exon nodes with zero incoming splice edges."""
+        return tuple(
+            sorted((int(n[0]), int(n[1])) for n in self.graph.nodes if self.graph.in_degree(n) == 0)
+        )
+
+    def leaves(self) -> tuple[Span, ...]:
+        """Return exon nodes with zero outgoing splice edges."""
+        return tuple(
+            sorted(
+                (int(n[0]), int(n[1])) for n in self.graph.nodes if self.graph.out_degree(n) == 0
+            )
+        )
+
+    def skipped_exon_triplets(
+        self,
+        *,
+        min_exon_span: int = 5,
+    ) -> tuple[tuple[Span, Span, Span], ...]:
+        """Return ``(left_exon, skipped_exon, right_exon)`` genomic coordinate triplets.
+
+        A node ``n`` is a skipped exon when it has a predecessor ``p`` and a
+        successor ``s`` that are also directly connected by a skipping edge
+        ``p -> s`` (matching SpliceGrapher's skipped-exon definition).
+        """
+        results: list[tuple[Span, Span, Span]] = []
+        for node in self.nodes():
+            if node[1] - node[0] < min_exon_span:
+                continue
+            preds = list(self.graph.predecessors(node))
+            succs = list(self.graph.successors(node))
+            if not preds or not succs:
+                continue
+            is_skipped = any(self.graph.has_edge(p, s) for p in preds for s in succs)
+            if not is_skipped:
+                continue
+            if self.strand == Strand.MINUS:
+                left_candidates = sorted(
+                    {(int(n[0]), int(n[1])) for n in succs},
+                    key=lambda item: (item[1] - item[0], -item[0]),
+                    reverse=True,
+                )
+                right_candidates = sorted(
+                    {(int(n[0]), int(n[1])) for n in preds},
+                    key=lambda item: (item[1] - item[0], -item[0]),
+                    reverse=True,
+                )
+            else:
+                left_candidates = sorted(
+                    {(int(n[0]), int(n[1])) for n in preds},
+                    key=lambda item: (item[1] - item[0], -item[0]),
+                    reverse=True,
+                )
+                right_candidates = sorted(
+                    {(int(n[0]), int(n[1])) for n in succs},
+                    key=lambda item: (item[1] - item[0], -item[0]),
+                    reverse=True,
+                )
+            results.append((left_candidates[0], node, right_candidates[0]))
+        results.sort(key=lambda triplet: triplet[1][0])
+        return tuple(results)
+
+
+def _merge_short_introns(graph: nx.DiGraph, *, min_intron: int) -> nx.DiGraph:
+    """Merge adjacent exon nodes separated by an intron span <= ``min_intron``."""
+    working = graph.copy()
+    while True:
+        merge_pair: tuple[Span, Span] | None = None
+        for u_node, v_node in sorted(working.edges):
+            coords = sorted((int(u_node[0]), int(u_node[1]), int(v_node[0]), int(v_node[1])))
+            gap = coords[2] - coords[1]
+            if gap <= min_intron:
+                merge_pair = ((int(u_node[0]), int(u_node[1])), (int(v_node[0]), int(v_node[1])))
+                break
+        if merge_pair is None:
+            break
+        u_span, v_span = merge_pair
+        merged: Span = (min(u_span[0], v_span[0]), max(u_span[1], v_span[1]))
+        preds = set(working.predecessors(u_span)) | set(working.predecessors(v_span))
+        succs = set(working.successors(u_span)) | set(working.successors(v_span))
+        preds.discard(u_span)
+        preds.discard(v_span)
+        succs.discard(u_span)
+        succs.discard(v_span)
+        working.remove_node(u_span)
+        if v_span in working:
+            working.remove_node(v_span)
+        working.add_node(merged)
+        for pred in preds:
+            if pred != merged:
+                working.add_edge(pred, merged)
+        for succ in succs:
+            if succ != merged:
+                working.add_edge(merged, succ)
+    return working
+
+
+def build_gene_splice_graph(
+    gene: Gene,
+    *,
+    min_exon: int = 1,
+    min_intron: int = 4,
+) -> GeneSpliceGraph:
+    """Build a deterministic per-gene NetworkX splice DAG from exon or CDS transcripts."""
+    use_cds = not any(transcript.exons for transcript in gene.transcripts.values())
+    graph = nx.DiGraph()
+
+    valid_transcripts = 0
+    for transcript_id in sorted(gene.transcripts):
+        transcript = gene.transcripts[transcript_id]
+        raw_exons = transcript.sorted_exons(use_cds=use_cds)
+        if not raw_exons or any(len(exon) < min_exon for exon in raw_exons):
+            continue
+        valid_transcripts += 1
+        ordered = tuple(reversed(raw_exons)) if gene.strand == Strand.MINUS else raw_exons
+        spans = [(exon.start, exon.end) for exon in ordered]
+        for span in spans:
+            graph.add_node(span)
+        for upstream, downstream in zip(spans[:-1], spans[1:], strict=True):
+            if upstream != downstream:
+                graph.add_edge(upstream, downstream)
+
+    if valid_transcripts == 0 or graph.number_of_nodes() == 0:
+        raise ValueError(f"Gene '{gene.gene_id}' has no valid exon/CDS records for splice graph.")
+
+    if graph.number_of_edges() > 0:
+        graph = _merge_short_introns(graph, min_intron=min_intron)
+
+    return GeneSpliceGraph(
+        gene_id=gene.gene_id,
+        chrom=gene.chrom,
+        strand=gene.strand,
+        graph=graph,
+    )
+
+
 def build_splice_graph(
     *,
     annotation_path: str | Path,
     alignment_path: str | Path | None = None,
 ) -> SpliceGraphContext:
     """Construct a deterministic splice DAG from annotation and optional alignment evidence."""
-    annotation_model = load_gene_models(str(annotation_path))
+    catalog = load_annotations(Path(annotation_path))
     graph = nx.DiGraph()
     intron_by_key: dict[IntronKey, IntronSupport] = {}
     intron_to_edges: dict[IntronKey, list[tuple[NodeKey, NodeKey]]] = defaultdict(list)
 
-    sorted_genes = sorted(
-        annotation_model.getAllGenes(),
-        key=lambda item: (item.chromosome, item.minpos, item.id),
-    )
-    for gene in sorted_genes:
-        transcript_items = sorted(gene.isoforms.items(), key=lambda item: item[0])
-        for transcript_id, isoform in transcript_items:
-            exons = sorted(
-                isoform.exons,
-                key=lambda exon: (exon.minpos, exon.maxpos),
-                reverse=gene.strand == "-",
-            )
+    for gene in catalog.all_genes():
+        strand = gene.strand.value
+        for transcript_id in sorted(gene.transcripts):
+            transcript = gene.transcripts[transcript_id]
+            use_cds = not transcript.exons and bool(transcript.cds)
+            ordered = transcript.sorted_exons(use_cds=use_cds)
+            exons = tuple(reversed(ordered)) if gene.strand == Strand.MINUS else ordered
             if len(exons) < 2:
                 continue
             for exon in exons:
-                node_key = _node_key(gene.id, exon.minpos, exon.maxpos, gene.strand)
+                node_key = _node_key(gene.gene_id, exon.start, exon.end, strand)
                 if node_key not in graph:
                     graph.add_node(
                         node_key,
-                        chrom=gene.chromosome,
-                        gene_id=gene.id,
-                        strand=gene.strand,
-                        start=exon.minpos,
-                        end=exon.maxpos,
+                        chrom=gene.chrom,
+                        gene_id=gene.gene_id,
+                        strand=strand,
+                        start=exon.start,
+                        end=exon.end,
                         transcript_ids={transcript_id},
                     )
                 else:
                     graph.nodes[node_key]["transcript_ids"].add(transcript_id)
 
             for upstream, downstream in zip(exons[:-1], exons[1:], strict=True):
-                upstream_key = _node_key(gene.id, upstream.minpos, upstream.maxpos, gene.strand)
-                downstream_key = _node_key(
-                    gene.id,
-                    downstream.minpos,
-                    downstream.maxpos,
-                    gene.strand,
-                )
-                intron_start = min(upstream.maxpos, downstream.maxpos) + 1
-                intron_end = max(upstream.minpos, downstream.minpos) - 1
+                upstream_key = _node_key(gene.gene_id, upstream.start, upstream.end, strand)
+                downstream_key = _node_key(gene.gene_id, downstream.start, downstream.end, strand)
+                intron_start = min(upstream.end, downstream.end) + 1
+                intron_end = max(upstream.start, downstream.start) - 1
                 if intron_start > intron_end:
                     continue
 
                 donor_position, acceptor_position = _splice_boundaries(
-                    strand=gene.strand,
+                    strand=strand,
                     intron_start=intron_start,
                     intron_end=intron_end,
                 )
                 intron_key = _intron_key(
-                    chrom=gene.chromosome,
-                    gene_id=gene.id,
-                    strand=gene.strand,
+                    chrom=gene.chrom,
+                    gene_id=gene.gene_id,
+                    strand=strand,
                     intron_start=intron_start,
                     intron_end=intron_end,
                 )
                 intron = intron_by_key.get(intron_key)
                 if intron is None:
                     intron = IntronSupport(
-                        chrom=gene.chromosome,
-                        gene_id=gene.id,
-                        strand=gene.strand,
+                        chrom=gene.chrom,
+                        gene_id=gene.gene_id,
+                        strand=strand,
                         intron_start=intron_start,
                         intron_end=intron_end,
                         donor_position=donor_position,
@@ -174,12 +362,7 @@ def build_splice_graph(
     introns = tuple(
         sorted(
             intron_by_key.values(),
-            key=lambda intron: (
-                intron.chrom,
-                intron.gene_id,
-                intron.intron_start,
-                intron.intron_end,
-            ),
+            key=lambda item: (item.chrom, item.gene_id, item.intron_start, item.intron_end),
         )
     )
     return SpliceGraphContext(graph=graph, introns=introns)
@@ -209,7 +392,7 @@ def _apply_alignment_support(
         for read in alignment_stream.fetch(until_eof=True):
             if read.is_unmapped or read.reference_id < 0:
                 continue
-            chrom = alignment_stream.get_reference_name(read.reference_id)
+            chrom = alignment_stream.get_reference_name(read.reference_id).lower()
             introns = introns_by_chrom.get(chrom)
             if not introns:
                 continue
@@ -235,7 +418,6 @@ def _update_junction_support(
     introns_by_span: dict[tuple[str, int, int], list[IntronKey]],
     intron_by_key: dict[IntronKey, IntronSupport],
 ) -> None:
-    """Increment per-intron junction support for reference-skip CIGAR operations."""
     if not read.cigartuples:
         return
     ref_pos = read.reference_start + 1
@@ -244,8 +426,7 @@ def _update_junction_support(
         if cigar_op == CigarOperation.REFERENCE_SKIP:
             intron_start = ref_pos
             intron_end = ref_pos + op_length - 1
-            intron_keys = introns_by_span.get((chrom, intron_start, intron_end), ())
-            for intron_key in intron_keys:
+            for intron_key in introns_by_span.get((chrom, intron_start, intron_end), ()):
                 intron_by_key[intron_key].junction_support += 1
             ref_pos += op_length
             continue
@@ -254,7 +435,6 @@ def _update_junction_support(
 
 
 def _update_retained_support(*, read: pysam.AlignedSegment, introns: list[IntronSupport]) -> None:
-    """Increment retained support when one aligned block spans an intron interior."""
     blocks = read.get_blocks()
     if not blocks:
         return
@@ -283,7 +463,6 @@ def _spans_intron(
     intron_start: int,
     intron_end: int,
 ) -> bool:
-    """Return True when any contiguous alignment block covers the full intron span."""
     for block_start, block_end in block_ranges:
         if block_start <= intron_start and block_end >= intron_end:
             return True
@@ -291,7 +470,6 @@ def _spans_intron(
 
 
 def _alignment_mode(path: Path) -> str:
-    """Select pysam alignment mode from file extension."""
     suffix = path.suffix.lower()
     if suffix == ".sam":
         return "r"
@@ -301,7 +479,6 @@ def _alignment_mode(path: Path) -> str:
 
 
 def _node_key(gene_id: str, start: int, end: int, strand: str) -> NodeKey:
-    """Return deterministic exon node identity."""
     return gene_id, start, end, strand
 
 
@@ -312,12 +489,10 @@ def _intron_key(
     intron_start: int,
     intron_end: int,
 ) -> IntronKey:
-    """Return deterministic intron identity."""
     return chrom, gene_id, strand, intron_start, intron_end
 
 
 def _splice_boundaries(*, strand: str, intron_start: int, intron_end: int) -> tuple[int, int]:
-    """Return donor/acceptor positions from genomic intron boundaries."""
     if strand == "-":
         return intron_end + 1, intron_start - 1
     return intron_start - 1, intron_end + 1

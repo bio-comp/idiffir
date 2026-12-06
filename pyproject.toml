@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.27.0"]
+requires = ["hatchling>=1.27.0,<2.0.0"]
 build-backend = "hatchling.build"
 
 [project.urls]
@@ -9,7 +9,7 @@ Repository = "https://github.com/bio-comp/iDiffIR"
 [project]
 name = "iDiffIR"
 version = "0.4.0"
-description = "Identifying differential intron retention from RNA-seq"
+description = "Standalone differential intron retention analysis from RNA-seq"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
 license = { file = "LICENSE" }
@@ -24,7 +24,6 @@ classifiers = [
 dependencies = [
   "scipy>=1.16.0",
   "numpy>=2.3.0",
-  "matplotlib>=3.10.0",
   "pysam>=0.24.1",
   "gffutils>=0.13",
   "networkx>=3.4.2",
@@ -32,23 +31,18 @@ dependencies = [
   "skops>=0.13.0",
   "pydantic>=2.10.0",
   "pydantic-settings>=2.7.0",
+  "polars>=1.20.0",
   "logfire>=3.0.0",
 ]
 
 [project.scripts]
 "idiffir.py" = "scripts.idiffir:main"
-"idiffir_plotter.py" = "scripts.idiffir_plotter:main"
 "getDepths.py" = "scripts.getDepths:main"
 "convertSam.py" = "scripts.convertSam:main"
-"simulate_IR.py" = "scripts.simulate_IR:main"
-"make_MISO_IR_GFF.py" = "scripts.make_MISO_IR_GFF:main"
-"make_MISO_AS_GFF.py" = "scripts.make_MISO_AS_GFF:main"
-"make_MISO_SE_GFF.py" = "scripts.make_MISO_SE_GFF:main"
 "get_gene_expression.py" = "scripts.get_gene_expression:main"
 "get_intron_expression.py" = "scripts.get_intron_expression:main"
-"run_miso_ir.py" = "scripts.run_miso_ir:main"
-"migrate_classifier_archives.py" = "scripts.migrate_classifier_archives:main"
 "train_splice_site_svm.py" = "scripts.train_splice_site_svm:main"
+"idiffir-genomespy" = "scripts.export_genomespy_spec:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["iDiffIR", "scripts"]
@@ -103,11 +97,7 @@ show_error_codes = true
 [[tool.mypy.overrides]]
 module = [
   "gffutils.*",
-  "joblib.*",
-  "matplotlib.*",
-  "mpl_toolkits.*",
   "networkx.*",
-  "pyfaidx.*",
   "pysam.*",
   "scipy.*",
   "sklearn.*",
@@ -117,6 +107,7 @@ ignore_missing_imports = true
 
 [dependency-groups]
 dev = [
+  "hatchling>=1.27.0,<2.0.0",
   "mypy>=1.19.1",
   "pytest>=9.0.0",
   "pytest-cov>=7.0.0",
@@ -124,5 +115,4 @@ dev = [
   "hypothesis>=6.120.0",
   "ruff>=0.15.2",
   "build>=1.2",
-  "joblib>=1.5.3",
 ]

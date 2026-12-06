@@ -1,12 +1,23 @@
-"""Modern sklearn/skops splice-site filtering primitives with strict trust boundaries."""
+"""Modern sklearn/skops splice-site filtering primitives with strict trust boundaries.
+
+Enforces:
+- Pydantic v2 metadata schema validation (``extra="forbid"``)
+- Explicit ``skops`` untrusted-type allowlist before deserialization
+- Exact sklearn ``Pipeline`` step contract (``CountVectorizer`` ->
+  ``StandardScaler(with_mean=False)`` -> ``SVC``) and fitted-state verification
+- Artifact SHA-256 compatibility checks and safe ZIP bundle containment
+"""
 
 from __future__ import annotations
 
 import math
+import stat
+import tempfile
+import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, Protocol, cast
 
 import numpy as np
@@ -14,9 +25,11 @@ import numpy.typing as npt
 import pysam
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from iDiffIR.annotation import compute_file_sha256, reverse_complement
+
 SCHEMA_VERSION: Literal["1"] = "1"
 
-# Explicitly qualified against skops==0.13.0 and scikit-learn==1.8.0 for the
+# Explicitly qualified against skops==0.13.0 and scikit-learn>=1.7.2 for the
 # CountVectorizer -> StandardScaler(with_mean=False) -> SVC Pipeline persisted
 # by SpliceSiteSvmModel.save(). Any artifact declaring types outside this set
 # is rejected before deserialization.
@@ -72,6 +85,9 @@ class SpliceSiteModelMetadata(BaseModel):
     ngram_min: int = Field(ge=1)
     ngram_max: int = Field(ge=1)
     schema_version: str = SCHEMA_VERSION
+    sklearn_version: str | None = None
+    artifact_filename: str | None = None
+    artifact_sha256: str | None = None
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -110,6 +126,31 @@ class SpliceSiteModelMetadata(BaseModel):
             raise ValueError("'threshold' must be finite")
         return numeric
 
+    @field_validator("artifact_filename", mode="before")
+    @classmethod
+    def _validate_artifact_filename(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if (
+            not isinstance(value, str)
+            or not value
+            or "/" in value
+            or "\\" in value
+            or ".." in value
+        ):
+            raise ValueError(f"Invalid artifact_filename '{value}'; expected a bare filename.")
+        return value
+
+    @field_validator("artifact_sha256", mode="before")
+    @classmethod
+    def _validate_artifact_sha256(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or len(value) != 64:
+            raise ValueError("'artifact_sha256' must be a 64-character hex SHA-256 digest.")
+        int(value, 16)
+        return value.lower()
+
     @model_validator(mode="after")
     def _validate_ngram_bounds(self) -> SpliceSiteModelMetadata:
         if self.ngram_min > self.ngram_max:
@@ -144,25 +185,90 @@ class _SequenceModel(Protocol):
 
 
 def _validate_loaded_pipeline(loaded: object) -> _SequenceModel:
-    """Verify a deserialized skops object satisfies the expected sklearn Pipeline contract."""
+    """Verify a deserialized skops object is a fitted CountVectorizer->Scaler->SVC Pipeline."""
+    from sklearn.exceptions import NotFittedError
+    from sklearn.feature_extraction.text import CountVectorizer
     from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.svm import SVC
+    from sklearn.utils.validation import check_is_fitted
 
     if not isinstance(loaded, Pipeline):
         raise ValueError(
             f"Loaded skops artifact must be an sklearn Pipeline, got {type(loaded).__name__}."
         )
-    if not callable(getattr(loaded, "predict", None)) or not callable(
-        getattr(loaded, "decision_function", None)
+
+    expected_steps = (
+        ("vectorizer", CountVectorizer),
+        ("scaler", StandardScaler),
+        ("svc", SVC),
+    )
+    if len(loaded.steps) != len(expected_steps):
+        raise ValueError(
+            f"Loaded skops Pipeline must have steps {[n for n, _ in expected_steps]}, "
+            f"got {[name for name, _ in loaded.steps]}."
+        )
+    for (actual_name, estimator), (expected_name, expected_cls) in zip(
+        loaded.steps, expected_steps, strict=True
     ):
-        raise ValueError("Loaded skops Pipeline does not implement predict/decision_function.")
+        if actual_name != expected_name or not isinstance(estimator, expected_cls):
+            raise ValueError(
+                f"Unexpected Pipeline step '{actual_name}' ({type(estimator).__name__}); "
+                f"expected '{expected_name}' ({expected_cls.__name__})."
+            )
+        if isinstance(estimator, StandardScaler) and estimator.with_mean:
+            raise ValueError("Pipeline StandardScaler must use with_mean=False for sparse k-mers.")
+    for actual_name, estimator in loaded.steps:
+        try:
+            check_is_fitted(estimator)
+        except NotFittedError as exc:
+            raise ValueError(f"Loaded skops Pipeline step '{actual_name}' is not fitted.") from exc
+
+    try:
+        check_is_fitted(loaded)
+    except NotFittedError as exc:
+        raise ValueError("Loaded skops Pipeline is not fitted.") from exc
+
     return cast(_SequenceModel, loaded)
+
+
+def _safe_extract_zip(archive_path: Path, destination: Path) -> None:
+    """Validate every ZIP entry before extraction, rejecting traversal, absolutes, and symlinks."""
+    resolved_dest = destination.resolve()
+    with zipfile.ZipFile(archive_path, "r") as bundle:
+        for info in bundle.infolist():
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise ValueError(
+                    f"Refusing to extract symlink entry '{info.filename}' from {archive_path}"
+                )
+            raw_name = info.filename
+            if raw_name.startswith("/") or raw_name.startswith("\\"):
+                raise ValueError(
+                    f"Refusing to extract absolute path '{raw_name}' from {archive_path}"
+                )
+            normalized_parts = PurePosixPath(raw_name.replace("\\", "/")).parts
+            if any(part == ".." for part in normalized_parts):
+                raise ValueError(
+                    f"Refusing to extract traversal path '{raw_name}' from {archive_path}"
+                )
+            if not normalized_parts:
+                continue
+            target = (resolved_dest / Path(*normalized_parts)).resolve()
+            if target != resolved_dest and not target.is_relative_to(resolved_dest):
+                raise ValueError(f"Refusing to extract path escaping destination: '{raw_name}'")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(info, "r") as src, target.open("wb") as dst:
+                dst.write(src.read())
 
 
 class SpliceSiteSvmModel:
     """Securely persisted char-kmer SVM classifier for splice-site filtering."""
 
     def __init__(self, *, pipeline: _SequenceModel, metadata: SpliceSiteModelMetadata) -> None:
-        """Store trained pipeline and model metadata."""
         self._pipeline = pipeline
         self.metadata = metadata
 
@@ -180,10 +286,11 @@ class SpliceSiteSvmModel:
         ngram_max: int = 3,
         c_value: float = 1.0,
     ) -> SpliceSiteSvmModel:
-        """Train one SVC model with explicit StandardScaler normalization."""
+        """Train one SVC model with explicit sparse-safe StandardScaler normalization."""
         if not records:
             raise ValueError("At least one training record is required.")
 
+        from sklearn import __version__ as sklearn_version
         from sklearn.feature_extraction.text import CountVectorizer
         from sklearn.pipeline import Pipeline
         from sklearn.preprocessing import StandardScaler
@@ -191,6 +298,9 @@ class SpliceSiteSvmModel:
 
         sequences = [record.sequence.upper() for record in records]
         labels = np.asarray([int(record.label) for record in records], dtype=np.int64)
+        if len(set(labels.tolist())) < 2:
+            raise ValueError("Training records must contain both positive (1) and negative (0).")
+
         raw_pipeline = Pipeline(
             [
                 (
@@ -215,6 +325,7 @@ class SpliceSiteSvmModel:
             threshold=threshold,
             ngram_min=ngram_min,
             ngram_max=ngram_max,
+            sklearn_version=sklearn_version,
         )
         return cls(pipeline=pipeline, metadata=metadata)
 
@@ -234,17 +345,41 @@ class SpliceSiteSvmModel:
         label = int(score > self.metadata.threshold)
         return label, score
 
-    def save(self, *, artifact_path: Path, metadata_path: Path) -> None:
+    def save(self, *, artifact_path: Path, metadata_path: Path) -> SpliceSiteModelMetadata:
         """Persist model pipeline with skops plus validated sidecar JSON metadata."""
         import skops.io as skops_io
+        from sklearn import __version__ as sklearn_version
 
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
         metadata_path.parent.mkdir(parents=True, exist_ok=True)
         skops_io.dump(self._pipeline, str(artifact_path))
+        artifact_digest = compute_file_sha256(artifact_path)
+        persisted_meta = self.metadata.model_copy(
+            update={
+                "sklearn_version": self.metadata.sklearn_version or sklearn_version,
+                "artifact_filename": artifact_path.name,
+                "artifact_sha256": artifact_digest,
+            }
+        )
+        self.metadata = persisted_meta
         metadata_path.write_text(
-            self.metadata.model_dump_json(indent=2) + "\n",
+            persisted_meta.model_dump_json(indent=2) + "\n",
             encoding="utf-8",
         )
+        return persisted_meta
+
+    def save_bundle_archive(self, archive_path: Path, *, stem: str = "model") -> Path:
+        """Package model artifact and sidecar metadata into a self-contained ZIP bundle."""
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="idiffir_clf_pack_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            art = tmp_root / f"{stem}.skops"
+            meta = tmp_root / f"{stem}.metadata.json"
+            self.save(artifact_path=art, metadata_path=meta)
+            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+                bundle.write(art, arcname=art.name)
+                bundle.write(meta, arcname=meta.name)
+        return archive_path
 
     @classmethod
     def load(
@@ -254,12 +389,33 @@ class SpliceSiteSvmModel:
         metadata_path: Path,
         allowed_types: frozenset[str] = ALLOWED_SKOPS_TYPES,
     ) -> SpliceSiteSvmModel:
-        """Load a persisted model and metadata pair enforcing an explicit skops allowlist."""
+        """Load a persisted model and metadata pair enforcing strict trust & integrity checks."""
         import skops.io as skops_io
+
+        if not artifact_path.is_file():
+            raise FileNotFoundError(f"Classifier artifact not found: {artifact_path}")
+        if not metadata_path.is_file():
+            raise FileNotFoundError(f"Classifier metadata not found: {metadata_path}")
 
         metadata = SpliceSiteModelMetadata.model_validate_json(
             metadata_path.read_text(encoding="utf-8")
         )
+        if (
+            metadata.artifact_filename is not None
+            and metadata.artifact_filename != artifact_path.name
+        ):
+            raise ValueError(
+                f"Metadata artifact_filename '{metadata.artifact_filename}' does not match "
+                f"'{artifact_path.name}'."
+            )
+        if metadata.artifact_sha256 is not None:
+            actual_sha = compute_file_sha256(artifact_path)
+            if actual_sha != metadata.artifact_sha256:
+                raise ValueError(
+                    f"Artifact SHA-256 mismatch for '{artifact_path}': "
+                    f"expected {metadata.artifact_sha256}, observed {actual_sha}."
+                )
+
         untrusted_types = set(skops_io.get_untrusted_types(file=str(artifact_path)))
         disallowed_types = sorted(untrusted_types - allowed_types)
         if disallowed_types:
@@ -271,10 +427,53 @@ class SpliceSiteSvmModel:
         pipeline = _validate_loaded_pipeline(loaded_obj)
         return cls(pipeline=pipeline, metadata=metadata)
 
+    @classmethod
+    def load_bundle_archive(
+        cls,
+        archive_path: Path,
+        *,
+        allowed_types: frozenset[str] = ALLOWED_SKOPS_TYPES,
+    ) -> SpliceSiteSvmModel:
+        """Safely extract and load one skops classifier bundle from a ZIP archive."""
+        if not archive_path.is_file():
+            raise FileNotFoundError(f"Classifier bundle archive not found: {archive_path}")
+        if archive_path.suffix.lower() != ".zip":
+            raise ValueError(f"Expected .zip classifier archive, got '{archive_path}'.")
+
+        with tempfile.TemporaryDirectory(prefix="idiffir_clf_unpack_") as tmp_dir:
+            root = Path(tmp_dir)
+            _safe_extract_zip(archive_path, root)
+            meta_files = sorted(root.glob("*.metadata.json"))
+            if len(meta_files) != 1:
+                raise ValueError(
+                    f"Expected exactly one *.metadata.json in '{archive_path}', "
+                    f"found {len(meta_files)}."
+                )
+            meta_path = meta_files[0]
+            metadata = SpliceSiteModelMetadata.model_validate_json(
+                meta_path.read_text(encoding="utf-8")
+            )
+            artifact_name = (
+                metadata.artifact_filename
+                if metadata.artifact_filename is not None
+                else meta_path.name[: -len(".metadata.json")] + ".skops"
+            )
+            artifact_path = (root / artifact_name).resolve()
+            if not artifact_path.is_relative_to(root.resolve()):
+                raise ValueError(f"Artifact path '{artifact_name}' escapes bundle root.")
+            return cls.load(
+                artifact_path=artifact_path,
+                metadata_path=meta_path,
+                allowed_types=allowed_types,
+            )
+
 
 def load_splice_site_model(spec_path: str | Path) -> SpliceSiteSvmModel:
-    """Load one model bundle from either ``.skops`` or ``.metadata.json`` path."""
-    artifact_path, metadata_path = _resolve_bundle_paths(Path(spec_path))
+    """Load one model bundle from ``.skops``, ``.metadata.json``, or ``.zip`` path."""
+    resolved = Path(spec_path)
+    if resolved.suffix.lower() == ".zip":
+        return SpliceSiteSvmModel.load_bundle_archive(resolved)
+    artifact_path, metadata_path = _resolve_bundle_paths(resolved)
     return SpliceSiteSvmModel.load(artifact_path=artifact_path, metadata_path=metadata_path)
 
 
@@ -318,8 +517,8 @@ def extract_sequence_context(
         )
 
     if strand == "-":
-        exon_sequence = _reverse_complement(exon_sequence)
-        intron_sequence = _reverse_complement(intron_sequence)
+        exon_sequence = reverse_complement(exon_sequence)
+        intron_sequence = reverse_complement(intron_sequence)
 
     if site_type == SpliceSiteType.DONOR:
         model_sequence = exon_sequence + intron_sequence
@@ -348,7 +547,6 @@ def _window_coordinates(
     exon_window: int,
     intron_window: int,
 ) -> tuple[int, int, int, int]:
-    """Compute exon/intron windows around one splice-site position."""
     if site_type == SpliceSiteType.DONOR and strand == "+":
         return position - exon_window + 1, position, position + 1, position + intron_window
     if site_type == SpliceSiteType.DONOR and strand == "-":
@@ -359,20 +557,12 @@ def _window_coordinates(
 
 
 def _fetch_one_based(*, reference: pysam.FastaFile, chrom: str, start: int, end: int) -> str:
-    """Fetch an inclusive 1-based reference interval from FASTA."""
     if start < 1 or end < start:
         raise ValueError(f"Invalid reference window [{start}, {end}]")
     return str(reference.fetch(chrom, start - 1, end))
 
 
-def _reverse_complement(sequence: str) -> str:
-    """Return DNA reverse complement for uppercase/lowercase ASCII sequence."""
-    translation = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
-    return sequence.translate(translation)[::-1]
-
-
 def _resolve_bundle_paths(spec_path: Path) -> tuple[Path, Path]:
-    """Resolve artifact and metadata paths from one user-provided model spec path."""
     if spec_path.suffix == ".skops":
         artifact_path = spec_path
         metadata_path = spec_path.with_suffix(".metadata.json")
@@ -388,5 +578,5 @@ def _resolve_bundle_paths(spec_path: Path) -> tuple[Path, Path]:
         return artifact_path, metadata_path
     raise ValueError(
         f"Unsupported model specification path '{spec_path}'. "
-        "Use either <name>.skops or <name>.metadata.json."
+        "Use either <name>.skops, <name>.metadata.json, or <name>.zip."
     )

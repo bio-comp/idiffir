@@ -40,15 +40,15 @@ jobs:
       - name: MyPy static type check
         run: uv run --no-sync mypy iDiffIR scripts tests
 
-      - name: Build wheel
-        run: uv build --wheel
+      - name: Build wheel (reproducibly constrained)
+        run: uv build --wheel --no-build-isolation
 
       - name: Validate locked wheel install outside source tree
         run: |
           uv export --locked --no-dev --no-hashes --no-emit-project > /tmp/idiffir-constraints.txt
           uv venv /tmp/idiffir-wheel-venv --python ${{ matrix.python-version }}
           uv pip install --python /tmp/idiffir-wheel-venv/bin/python -c /tmp/idiffir-constraints.txt --force-reinstall dist/*.whl
-          (cd /tmp && /tmp/idiffir-wheel-venv/bin/python -c "import iDiffIR; print(iDiffIR.__version__)" && /tmp/idiffir-wheel-venv/bin/idiffir.py --help > /dev/null)
+          (cd /tmp && /tmp/idiffir-wheel-venv/bin/python -c "import importlib.util, iDiffIR; assert importlib.util.find_spec('iDiffIR.SpliceGrapher') is None; assert importlib.util.find_spec('matplotlib') is None; print(iDiffIR.__version__)" && /tmp/idiffir-wheel-venv/bin/idiffir.py --help > /dev/null)
 
       - name: Run non-performance tests with branch and subprocess coverage
         run: uv run --no-sync pytest -m "not performance" --cov --cov-report=term --cov-report=xml

@@ -1,13 +1,17 @@
-"""Deterministic parallel execution with explicit worker lifecycle and error propagation.
+"""Deterministic parallel execution with bounded failure propagation and cleanup.
 
-Replaces legacy unbounded ``multiprocessing.Queue.get()`` loops in ``Stat.py``
-so worker exceptions, abrupt worker exits, and incomplete task populations
-propagate deterministically without hanging.
+Guarantees:
+- Deterministic input-order preservation across serial and multi-process runs.
+- Immediate failure propagation on worker exceptions or abrupt worker exits.
+- Bounded cleanup of slow sibling workers on failure (via Python 3.14
+  ``ProcessPoolExecutor.terminate_workers()`` / ``kill_workers()``) so neither
+  slow siblings nor pool teardown can block or leak orphan processes.
 """
 
 from __future__ import annotations
 
 import multiprocessing
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
@@ -21,6 +25,7 @@ class WorkerExecutionError(RuntimeError):
 
 
 _MISSING: object = object()
+_DEFAULT_TERMINATE_GRACE_SECONDS: float = 0.5
 
 
 def _execute_serial[T, R](
@@ -80,6 +85,39 @@ def _collect_future_result[R](
         raise
 
 
+def _bounded_abort_pool(
+    executor: ProcessPoolExecutor,
+    *,
+    grace_seconds: float = _DEFAULT_TERMINATE_GRACE_SECONDS,
+) -> None:
+    """Terminate running pool workers promptly with SIGKILL fallback and reap them."""
+    processes = list(getattr(executor, "_processes", {}).values())
+    try:
+        executor.terminate_workers()
+    except Exception:
+        for proc in processes:
+            if proc.is_alive():
+                proc.terminate()
+
+    deadline = time.monotonic() + max(0.05, grace_seconds)
+    for proc in processes:
+        remaining = max(0.0, deadline - time.monotonic())
+        proc.join(timeout=remaining)
+
+    survivors = [proc for proc in processes if proc.is_alive()]
+    if survivors:
+        try:
+            executor.kill_workers()
+        except Exception:
+            for proc in survivors:
+                if proc.is_alive():
+                    proc.kill()
+        for proc in survivors:
+            proc.join(timeout=0.5)
+
+    executor.shutdown(wait=True, cancel_futures=True)
+
+
 def _execute_pool[T, R](
     worker: Callable[[T], R],
     tasks: Sequence[T],
@@ -93,6 +131,7 @@ def _execute_pool[T, R](
     total = len(tasks)
     ordered_results: list[object] = [_MISSING] * total
     completed_count = 0
+    failed = False
 
     executor = ProcessPoolExecutor(max_workers=worker_count, mp_context=context)
     pending: dict[Future[R], int] = {}
@@ -109,10 +148,15 @@ def _execute_pool[T, R](
                 completed_count += 1
                 if on_result is not None:
                     on_result(outcome)
-    finally:
+    except BaseException:
+        failed = True
         for remaining in pending:
             remaining.cancel()
-        executor.shutdown(wait=True, cancel_futures=True)
+        _bounded_abort_pool(executor)
+        raise
+    finally:
+        if not failed:
+            executor.shutdown(wait=True, cancel_futures=True)
 
     if completed_count != total or any(item is _MISSING for item in ordered_results):
         incomplete_err = WorkerExecutionError(

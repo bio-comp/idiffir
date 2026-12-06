@@ -1,19 +1,17 @@
-"""Tests for invalid BAM/CLI inputs, zero-variance Z-scores, and resource hygiene."""
+"""Tests for invalid BAM/CLI inputs, zero-variance Z-scores, and edge cases."""
 
 from __future__ import annotations
 
 import subprocess
 import sys
-import warnings
 from argparse import Namespace
 from pathlib import Path
 
 import pysam
 import pytest
 
+from iDiffIR.annotation import load_annotations
 from iDiffIR.IntronModel import makeModels
-from iDiffIR.SpliceGrapher.formats.annotation_io import load_gene_models
-from iDiffIR.SpliceGrapher.formats.loader import loadGeneModels
 from iDiffIR.Stat import computeIRStatistics
 from iDiffIR.Stat import testIR as run_test_ir
 from iDiffIR.Stat import testSE as run_test_se
@@ -66,7 +64,6 @@ def test_cli_rejects_empty_unindexed_and_disjoint_bams_cleanly(tmp_path: Path) -
     unindexed_bam = _write_bam(tmp_path / "unindexed.bam", "chr1", [0, 200], index=False)
     other_chr_bam = _write_bam(tmp_path / "chr2.bam", "chr2", [0, 200], index=True)
 
-    # Empty BAM must fail cleanly (no ZeroDivisionError)
     cp_empty = subprocess.run(
         [
             sys.executable,
@@ -74,7 +71,6 @@ def test_cli_rejects_empty_unindexed_and_disjoint_bams_cleanly(tmp_path: Path) -
             str(gff),
             str(empty_bam),
             str(good_bam),
-            "-n",
             "-o",
             str(tmp_path / "out_empty"),
         ],
@@ -87,7 +83,6 @@ def test_cli_rejects_empty_unindexed_and_disjoint_bams_cleanly(tmp_path: Path) -
     assert "zero mapped reads" in cp_empty.stderr
     assert "ZeroDivisionError" not in cp_empty.stderr
 
-    # Unindexed BAM must fail cleanly
     cp_noidx = subprocess.run(
         [
             sys.executable,
@@ -95,7 +90,6 @@ def test_cli_rejects_empty_unindexed_and_disjoint_bams_cleanly(tmp_path: Path) -
             str(gff),
             str(unindexed_bam),
             str(good_bam),
-            "-n",
             "-o",
             str(tmp_path / "out_noidx"),
         ],
@@ -107,7 +101,6 @@ def test_cli_rejects_empty_unindexed_and_disjoint_bams_cleanly(tmp_path: Path) -
     assert cp_noidx.returncode != 0
     assert "indexed" in cp_noidx.stderr.lower()
 
-    # Disjoint reference chromosomes must raise clear error
     cp_disjoint = subprocess.run(
         [
             sys.executable,
@@ -115,7 +108,6 @@ def test_cli_rejects_empty_unindexed_and_disjoint_bams_cleanly(tmp_path: Path) -
             str(gff),
             str(good_bam),
             str(other_chr_bam),
-            "-n",
             "-o",
             str(tmp_path / "out_disjoint"),
         ],
@@ -136,8 +128,8 @@ def test_zero_variance_ir_and_empty_tested_populations(tmp_path: Path) -> None:
     out_dir = tmp_path / "out"
     (out_dir / "lists").mkdir(parents=True)
 
-    gm = loadGeneModels(str(gff), verbose=False, outdir=str(out_dir))
-    records = makeModels(gm, str(out_dir), verbose=False, exonic=False, procs=1)
+    catalog = load_annotations(gff, outdir=out_dir)
+    records = makeModels(catalog, out_dir, verbose=False, exonic=False, procs=1)
     nspace = Namespace(
         factor1bamfiles=[str(b1)],
         factor2bamfiles=[str(b2)],
@@ -148,25 +140,8 @@ def test_zero_variance_ir_and_empty_tested_populations(tmp_path: Path) -> None:
         multTest="BH",
         verbose=False,
     )
-    # Single tested event has sigma == 0 -> explicit ValueError rather than FloatingPointError
     with pytest.raises(ValueError, match="zero-variance IR statistic population"):
         computeIRStatistics(records, nspace, {"chr1"}, [1.0], [1.0])
 
-    # Empty tested-event populations in testIR and testSE must not crash
     run_test_ir([], range(2, 5), nspace)
     run_test_se([], range(2, 5), nspace)
-
-
-@pytest.mark.unit
-def test_annotation_io_closes_sqlite_connection_without_resource_warning(tmp_path: Path) -> None:
-    gff = _write_single_gene_gff(tmp_path / "model.gff3")
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", ResourceWarning)
-        model = load_gene_models(str(gff))
-        assert len(model.getAllGenes()) == 1
-    sqlite_warnings = [
-        w
-        for w in caught
-        if issubclass(w.category, ResourceWarning) and "unclosed database" in str(w.message)
-    ]
-    assert not sqlite_warnings

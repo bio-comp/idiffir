@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import multiprocessing
 from collections import defaultdict
 
 import numpy as np
@@ -10,59 +11,20 @@ import pysam
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from iDiffIR.annotation import reverse_complement
 from iDiffIR.BamfileIO import CigarOp, processRead
 from iDiffIR.execution import execute_tasks
+from iDiffIR.genomespy import to_genomespy_interval
 from iDiffIR.multi_test import bh, bonferroni
 from iDiffIR.splice_core.filtering import (
     SpliceSiteModelMetadata,
     SpliceSiteType,
-    _reverse_complement,
     _window_coordinates,
-)
-from iDiffIR.SpliceGrapher.predict.model_schema import (
-    ArtifactFormat,
-    ClassifierTask,
-    FeatureMapping,
-    ModelMetadata,
 )
 
 
 def _double(value: int) -> int:
     return value * 2
-
-
-@given(
-    task=st.sampled_from(list(ClassifierTask)),
-    fmt=st.sampled_from(list(ArtifactFormat)),
-    threshold=st.one_of(
-        st.none(),
-        st.floats(min_value=-1e6, max_value=1e6, allow_nan=False, allow_infinity=False),
-    ),
-    mapping_count=st.integers(min_value=0, max_value=4),
-)
-@settings(max_examples=40)
-def test_model_metadata_json_round_trip_property(
-    task: ClassifierTask,
-    fmt: ArtifactFormat,
-    threshold: float | None,
-    mapping_count: int,
-) -> None:
-    mappings = tuple(
-        FeatureMapping(legacy_name=f"old_{idx}", sklearn_name=f"new_{idx}", notes=f"n{idx}")
-        for idx in range(mapping_count)
-    )
-    meta = ModelMetadata(
-        classifier_task=task,
-        artifact_format=fmt,
-        artifact_path="models/clf.skops",
-        sklearn_version="1.8.0",
-        feature_extractor="char_ngram_v1",
-        feature_mappings=mappings,
-        threshold=threshold,
-    )
-    encoded = meta.model_dump_json()
-    decoded = ModelMetadata.model_validate_json(encoded)
-    assert decoded == meta
 
 
 @given(
@@ -97,7 +59,20 @@ def test_splice_site_metadata_round_trip_property(
 @given(seq=st.text(alphabet="ACGTacgtNn", min_size=0, max_size=60))
 @settings(max_examples=50)
 def test_reverse_complement_involution_property(seq: str) -> None:
-    assert _reverse_complement(_reverse_complement(seq)) == seq
+    assert reverse_complement(reverse_complement(seq)) == seq
+
+
+@given(
+    start=st.integers(min_value=1, max_value=1_000_000),
+    span=st.integers(min_value=0, max_value=10_000),
+)
+@settings(max_examples=50)
+def test_genomespy_interval_conversion_preserves_length_property(start: int, span: int) -> None:
+    end = start + span
+    g_start, g_end = to_genomespy_interval(start, end)
+    assert g_start == start - 1
+    assert g_end == end
+    assert (g_end - g_start) == (end - start + 1)
 
 
 @given(
@@ -124,7 +99,6 @@ def test_window_coordinates_exact_span_lengths_property(
     )
     assert ee - es + 1 == exon_window
     assert ie - is_ + 1 == intron_window
-    # Exon and intron windows must be strictly adjacent and non-overlapping
     assert (ee + 1 == is_) or (ie + 1 == es)
 
 
@@ -190,15 +164,17 @@ def test_bh_and_bonferroni_probability_and_monotonicity_properties(pvals: list[f
         assert q_bf + 1e-12 >= raw
         assert q_bf + 1e-12 >= q_bh
 
-    # BH adjusted values must be non-decreasing when sorted by raw p-value.
     order = sorted(range(len(pvals)), key=lambda i: pvals[i])
     sorted_bh = [adj_bh[i] for i in order]
     for prev, nxt in zip(sorted_bh[:-1], sorted_bh[1:], strict=True):
         assert prev <= nxt + 1e-12 or math.isclose(prev, nxt, abs_tol=1e-12)
 
 
-@given(items=st.lists(st.integers(min_value=-1000, max_value=1000), min_size=0, max_size=8))
-@settings(max_examples=15)
-def test_execute_tasks_serial_pool_equivalence(items: list[int]) -> None:
+@given(items=st.lists(st.integers(min_value=-1000, max_value=1000), min_size=0, max_size=6))
+@settings(max_examples=6, deadline=None)
+def test_execute_tasks_genuine_serial_and_parallel_equivalence(items: list[int]) -> None:
+    """Serial (procs=1) and multi-process (procs=2) execution must match identically."""
+    ctx = multiprocessing.get_context("spawn")
     serial = execute_tasks(_double, items, procs=1)
-    assert serial == [x * 2 for x in items]
+    parallel = execute_tasks(_double, items, procs=2, mp_context=ctx)
+    assert serial == parallel == [x * 2 for x in items]

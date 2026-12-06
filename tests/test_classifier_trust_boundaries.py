@@ -1,4 +1,4 @@
-"""Security and trust-boundary tests for skops loading, metadata schemas, and ZIP migration."""
+"""Security and trust-boundary tests for skops loading, fitted-state checks, and ZIP bundles."""
 
 from __future__ import annotations
 
@@ -11,6 +11,10 @@ from types import MappingProxyType
 import pytest
 import skops.io as skops_io
 from pydantic import ValidationError
+from sklearn.feature_extraction.text import CountVectorizer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
 
 from iDiffIR.splice_core.filtering import (
     SequenceSiteLabel,
@@ -18,100 +22,91 @@ from iDiffIR.splice_core.filtering import (
     SpliceSiteSvmModel,
     SpliceSiteType,
     TrainableSequenceRecord,
+    load_splice_site_model,
 )
-from iDiffIR.SpliceGrapher.predict.model_schema import (
-    ModelMetadata,
-    load_model_metadata,
-)
-from iDiffIR.SpliceGrapher.predict.sklearn_migration import migrate_archive
 
 
-def _valid_model_metadata_payload() -> dict[str, object]:
-    return {
-        "schema_version": "1",
-        "classifier_task": "site_donor",
-        "artifact_format": "joblib",
-        "artifact_path": "models/gt_don.joblib",
-        "sklearn_version": "1.8.0",
-        "feature_extractor": "char_ngram_count_v1",
-        "feature_mappings": [
-            {"legacy_name": "mink", "sklearn_name": "kmer_min", "notes": "ok"},
-        ],
-        "threshold": 0.5,
-        "legacy_config_path": "gt_don.cfg",
-        "legacy_svm_path": "gt_don.svm",
-    }
-
-
-@pytest.mark.unit
-def test_skops_loader_accepts_legit_model_and_rejects_untrusted_types(tmp_path: Path) -> None:
-    records = [
+def _sample_records() -> list[TrainableSequenceRecord]:
+    return [
         TrainableSequenceRecord("AAAAGTCCCC", SequenceSiteLabel.POSITIVE),
         TrainableSequenceRecord("AAAGGTCCCT", SequenceSiteLabel.POSITIVE),
         TrainableSequenceRecord("TTTTAGGGGG", SequenceSiteLabel.NEGATIVE),
         TrainableSequenceRecord("TTTCAGGGGG", SequenceSiteLabel.NEGATIVE),
     ]
-    model = SpliceSiteSvmModel.train(records)
+
+
+@pytest.mark.unit
+def test_skops_loader_accepts_legit_model_and_rejects_untrusted_unfitted_and_tampered(
+    tmp_path: Path,
+) -> None:
+    model = SpliceSiteSvmModel.train(_sample_records())
     legit_art = tmp_path / "legit.skops"
     legit_meta = tmp_path / "legit.metadata.json"
-    model.save(artifact_path=legit_art, metadata_path=legit_meta)
+    saved_meta = model.save(artifact_path=legit_art, metadata_path=legit_meta)
+    assert saved_meta.artifact_sha256 is not None
+    assert saved_meta.artifact_filename == "legit.skops"
 
     loaded = SpliceSiteSvmModel.load(artifact_path=legit_art, metadata_path=legit_meta)
-    assert loaded.metadata == model.metadata
+    assert loaded.metadata == saved_meta
     assert loaded.predict_labels(["AAAAGTCCCC"]).shape == (1,)
 
-    # Negative control 1: benign non-allowlisted stdlib type must be rejected before load.
+    # Negative control 1: tampered artifact bytes must fail SHA-256 verification.
+    tampered_art = tmp_path / "tampered.skops"
+    tampered_art.write_bytes(legit_art.read_bytes() + b"\x00")
+    tampered_meta = tmp_path / "tampered.metadata.json"
+    tampered_meta.write_text(
+        saved_meta.model_copy(update={"artifact_filename": "tampered.skops"}).model_dump_json(),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        SpliceSiteSvmModel.load(artifact_path=tampered_art, metadata_path=tampered_meta)
+
+    # Helper metadata without hash/filename pin for direct skops payload controls
+    unpinned_meta = tmp_path / "unpinned.metadata.json"
+    unpinned_meta.write_text(
+        saved_meta.model_copy(
+            update={"artifact_filename": None, "artifact_sha256": None}
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+
+    # Negative control 2: benign non-allowlisted stdlib type rejected before deserialization.
     rogue_type_art = tmp_path / "rogue_type.skops"
     skops_io.dump({"value": decimal.Decimal("1.25")}, str(rogue_type_art))
     with pytest.raises(ValueError, match="untrusted types outside allowlist"):
-        SpliceSiteSvmModel.load(artifact_path=rogue_type_art, metadata_path=legit_meta)
+        SpliceSiteSvmModel.load(artifact_path=rogue_type_art, metadata_path=unpinned_meta)
 
-    # Negative control 2: built-in-only non-Pipeline payload must fail interface validation.
+    # Negative control 3: built-in non-Pipeline object rejected.
     wrong_obj_art = tmp_path / "wrong_obj.skops"
     skops_io.dump({"not": "a_pipeline"}, str(wrong_obj_art))
     with pytest.raises(ValueError, match="must be an sklearn Pipeline"):
-        SpliceSiteSvmModel.load(artifact_path=wrong_obj_art, metadata_path=legit_meta)
+        SpliceSiteSvmModel.load(artifact_path=wrong_obj_art, metadata_path=unpinned_meta)
 
+    # Negative control 4: unfitted Pipeline must be rejected before inference.
+    unfitted_pipe = Pipeline(
+        [
+            ("vectorizer", CountVectorizer(analyzer="char", ngram_range=(1, 2))),
+            ("scaler", StandardScaler(with_mean=False)),
+            ("svc", SVC(kernel="linear")),
+        ]
+    )
+    unfitted_art = tmp_path / "unfitted.skops"
+    skops_io.dump(unfitted_pipe, str(unfitted_art))
+    with pytest.raises(ValueError, match="not fitted"):
+        SpliceSiteSvmModel.load(artifact_path=unfitted_art, metadata_path=unpinned_meta)
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"feature_mappings": "not_a_list"},
-        {"feature_mappings": None},
-        {"feature_mappings": ["not_a_dict"]},
-        {"feature_mappings": [{1: "a", "legacy_name": "a", "sklearn_name": "b"}]},
-        {"feature_mappings": [{"legacy_name": "a"}]},
-        {"feature_mappings": [{"legacy_name": None, "sklearn_name": "b"}]},
-        {"feature_mappings": [{"legacy_name": "a", "sklearn_name": 123}]},
-        {"threshold": True},
-        {"threshold": [1.0]},
-        {"threshold": float("nan")},
-        {"threshold": float("inf")},
-        {"artifact_path": None},
-        {"artifact_path": ["x"]},
-        {"legacy_config_path": {"bad": 1}},
-        {"schema_version": 1},
-        {"unexpected_extra_key": "rejected"},
-    ],
-)
-def test_model_metadata_rejects_malformed_inputs(overrides: dict[str, object]) -> None:
-    payload = _valid_model_metadata_payload()
-    payload.update(overrides)
-    with pytest.raises((ValidationError, ValueError)):
-        ModelMetadata.from_dict(payload)
-
-
-@pytest.mark.unit
-def test_model_metadata_accepts_mapping_proxy_and_rejects_non_object_json(tmp_path: Path) -> None:
-    payload = _valid_model_metadata_payload()
-    parsed = ModelMetadata.from_dict(MappingProxyType(payload))
-    assert parsed.artifact_path == "models/gt_don.joblib"
-
-    bad_json = tmp_path / "bad.json"
-    bad_json.write_text("[]", encoding="utf-8")
-    with pytest.raises(ValidationError):
-        load_model_metadata(bad_json)
+    # Negative control 5: Pipeline with wrong step config (with_mean=True) rejected.
+    bad_step_pipe = Pipeline(
+        [
+            ("vectorizer", CountVectorizer(analyzer="char", ngram_range=(1, 2))),
+            ("scaler", StandardScaler(with_mean=True)),
+            ("svc", SVC(kernel="linear")),
+        ]
+    )
+    bad_step_art = tmp_path / "bad_step.skops"
+    skops_io.dump(bad_step_pipe, str(bad_step_art))
+    with pytest.raises(ValueError, match="with_mean=False"):
+        SpliceSiteSvmModel.load(artifact_path=bad_step_art, metadata_path=unpinned_meta)
 
 
 @pytest.mark.unit
@@ -126,75 +121,52 @@ def test_splice_site_metadata_validation_boundaries() -> None:
         ngram_max=3,
     )
     assert valid.dimer == "GT"
+    assert SpliceSiteModelMetadata.from_dict(MappingProxyType(valid.to_dict())) == valid
 
-    with pytest.raises(ValidationError):
-        SpliceSiteModelMetadata.from_dict({**valid.to_dict(), "threshold": True})
-    with pytest.raises(ValidationError):
-        SpliceSiteModelMetadata.from_dict({**valid.to_dict(), "threshold": float("nan")})
-    with pytest.raises(ValidationError):
-        SpliceSiteModelMetadata.from_dict({**valid.to_dict(), "ngram_min": 4, "ngram_max": 2})
-    with pytest.raises(ValidationError):
-        SpliceSiteModelMetadata.from_dict({**valid.to_dict(), "extra": 1})
+    for bad_override in (
+        {"threshold": True},
+        {"threshold": float("nan")},
+        {"threshold": float("inf")},
+        {"ngram_min": 4, "ngram_max": 2},
+        {"schema_version": "99"},
+        {"artifact_filename": "../escape.skops"},
+        {"artifact_sha256": "not-a-sha"},
+        {"extra": 1},
+    ):
+        with pytest.raises((ValidationError, ValueError)):
+            SpliceSiteModelMetadata.from_dict({**valid.to_dict(), **bad_override})
 
 
 @pytest.mark.unit
-def test_migrate_archive_rejects_zip_traversal_and_symlinks(tmp_path: Path) -> None:
+def test_bundle_archive_roundtrip_and_zip_containment_controls(tmp_path: Path) -> None:
+    model = SpliceSiteSvmModel.train(_sample_records())
+    bundle_zip = model.save_bundle_archive(tmp_path / "donor_bundle.zip", stem="gt_donor")
+    restored = load_splice_site_model(bundle_zip)
+    assert restored.metadata == model.metadata
+    assert (
+        restored.predict_labels(["AAAAGTCCCC"]).tolist()
+        == model.predict_labels(["AAAAGTCCCC"]).tolist()
+    )
+
+    # Traversal ZIP entry rejected
     traversal_zip = tmp_path / "traversal.zip"
     with zipfile.ZipFile(traversal_zip, "w") as bundle:
-        bundle.writestr("../escape.cfg", "[SpliceGrapherConfig]\n")
+        bundle.writestr("../escape.metadata.json", "{}")
     with pytest.raises(ValueError, match="traversal path"):
-        migrate_archive(traversal_zip, tmp_path / "out_traversal")
+        SpliceSiteSvmModel.load_bundle_archive(traversal_zip)
 
+    # Absolute ZIP entry rejected
     abs_zip = tmp_path / "abs.zip"
     with zipfile.ZipFile(abs_zip, "w") as bundle:
-        bundle.writestr("/tmp/escape.cfg", "[SpliceGrapherConfig]\n")
+        bundle.writestr("/tmp/escape.metadata.json", "{}")
     with pytest.raises(ValueError, match="absolute path"):
-        migrate_archive(abs_zip, tmp_path / "out_abs")
+        SpliceSiteSvmModel.load_bundle_archive(abs_zip)
 
+    # Symlink ZIP entry rejected
     symlink_zip = tmp_path / "symlink.zip"
     with zipfile.ZipFile(symlink_zip, "w") as bundle:
-        info = zipfile.ZipInfo("link.fa")
+        info = zipfile.ZipInfo("link.skops")
         info.external_attr = (stat.S_IFLNK | 0o777) << 16
-        bundle.writestr(info, "../outside.fa")
+        bundle.writestr(info, "../outside.skops")
     with pytest.raises(ValueError, match="symlink entry"):
-        migrate_archive(symlink_zip, tmp_path / "out_symlink")
-
-
-@pytest.mark.unit
-def test_migrate_archive_rejects_cfg_fasta_and_svm_path_escape(tmp_path: Path) -> None:
-    outside_fa = tmp_path / "outside.fa"
-    outside_fa.write_text(">p1 label=1\nAAAAGTCCCC\n", encoding="utf-8")
-
-    # Config references ../outside.fa even though the ZIP itself has only safe member names.
-    cfg_escape_zip = tmp_path / "cfg_escape.zip"
-    with zipfile.ZipFile(cfg_escape_zip, "w") as bundle:
-        bundle.writestr(
-            "gt_don.cfg",
-            "[SpliceGrapherConfig]\n"
-            "dimer = gt\n"
-            "acceptor = False\n"
-            "fasta_path = ../outside.fa\n"
-            "svm_path = gt_don.svm\n"
-            "c = 1.0\n"
-            "mink = 1\n"
-            "maxk = 2\n",
-        )
-    with pytest.raises(ValueError, match="Unsafe path traversal"):
-        migrate_archive(cfg_escape_zip, tmp_path / "out_cfg_escape")
-
-    svm_escape_zip = tmp_path / "svm_escape.zip"
-    with zipfile.ZipFile(svm_escape_zip, "w") as bundle:
-        bundle.writestr("gt_don.fa", ">p1 label=1\nAAAAGTCCCC\n>n1 label=0\nTTTTAGGGGG\n")
-        bundle.writestr(
-            "gt_don.cfg",
-            "[SpliceGrapherConfig]\n"
-            "dimer = gt\n"
-            "acceptor = False\n"
-            "fasta_path = gt_don.fa\n"
-            "svm_path = /etc/passwd\n"
-            "c = 1.0\n"
-            "mink = 1\n"
-            "maxk = 2\n",
-        )
-    with pytest.raises(ValueError, match="Unsafe absolute path"):
-        migrate_archive(svm_escape_zip, tmp_path / "out_svm_escape")
+        SpliceSiteSvmModel.load_bundle_archive(symlink_zip)
