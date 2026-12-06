@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 
 from iDiffIR.splice_core.graph import IntronSupport, NodeKey, SpliceGraphContext
 
 
-class AlternativeSpliceSiteType(str, Enum):
+class AlternativeSpliceSiteType(StrEnum):
     """Alternative splice-site classes represented in traversal outputs."""
 
     ALT5 = "alt5"
@@ -120,9 +120,7 @@ def detect_exon_skipping(
                     continue
                 included_support = int(
                     graph[predecessor_key][node_key].get("junction_support", 0)
-                ) + int(
-                    graph[node_key][successor_key].get("junction_support", 0)
-                )
+                ) + int(graph[node_key][successor_key].get("junction_support", 0))
                 if included_support < min_include_support:
                     continue
                 signature = (
@@ -172,9 +170,9 @@ def detect_alternative_splice_sites(
     donor_groups: dict[tuple[str, str, str, int], list[IntronSupport]] = defaultdict(list)
     acceptor_groups: dict[tuple[str, str, str, int], list[IntronSupport]] = defaultdict(list)
     for intron in introns:
-        donor_groups[
-            (intron.gene_id, intron.chrom, intron.strand, intron.donor_position)
-        ].append(intron)
+        donor_groups[(intron.gene_id, intron.chrom, intron.strand, intron.donor_position)].append(
+            intron
+        )
         acceptor_groups[
             (intron.gene_id, intron.chrom, intron.strand, intron.acceptor_position)
         ].append(intron)

@@ -105,6 +105,7 @@ module = [
   "gffutils.*",
   "joblib.*",
   "matplotlib.*",
+  "mpl_toolkits.*",
   "networkx.*",
   "pyfaidx.*",
   "pysam.*",

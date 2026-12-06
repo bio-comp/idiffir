@@ -103,7 +103,7 @@ def build_splice_graph(
                 else:
                     graph.nodes[node_key]["transcript_ids"].add(transcript_id)
 
-            for upstream, downstream in zip(exons[:-1], exons[1:]):
+            for upstream, downstream in zip(exons[:-1], exons[1:], strict=True):
                 upstream_key = _node_key(gene.id, upstream.minpos, upstream.maxpos, gene.strand)
                 downstream_key = _node_key(
                     gene.id,

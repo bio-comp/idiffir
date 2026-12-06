@@ -1,14 +1,17 @@
-
 """Bamfile fetching and writing functionality
 
 Bamfile I/O operations for **iDiffIR**
 """
+
+from __future__ import annotations
+
 import sys
 from collections import defaultdict
 from enum import IntEnum
 from typing import Protocol
 
 import numpy
+import numpy.typing as npt
 import pysam
 
 
@@ -63,7 +66,7 @@ class CigarOp(IntEnum):
         }
 
     @classmethod
-    def from_code(cls, code: int) -> "CigarOp | None":
+    def from_code(cls, code: int) -> CigarOp | None:
         """Resolve a raw pysam CIGAR opcode to an enum value."""
         try:
             return cls(code)
@@ -73,10 +76,11 @@ class CigarOp(IntEnum):
 
 REFERENCE_MATCH_OPS = {CigarOp.MATCH, CigarOp.EQUAL, CigarOp.DIFF}
 JunctionCounts = dict[tuple[int, int], int]
-DepthsAndJunctions = tuple[numpy.ndarray, JunctionCounts]
+DepthArray = npt.NDArray[numpy.int_]
+DepthsAndJunctions = tuple[DepthArray, JunctionCounts]
 ReplicateDepthsAndJunctions = tuple[
-    numpy.ndarray,
-    numpy.ndarray,
+    DepthArray,
+    DepthArray,
     list[JunctionCounts],
     list[JunctionCounts],
 ]
@@ -99,7 +103,7 @@ def _normalize_reference_name(name: str | bytes) -> str:
 
 def processRead(
     read: pysam.AlignedSegment,
-    depths: numpy.ndarray,
+    depths: DepthArray,
     junctions: JunctionCounts,
     min_idx: int,
     max_idx: int,
@@ -143,10 +147,10 @@ def processRead(
             depths[start:end] += 1
             pos = pos + op_length
 
-        #insertion
+        # insertion
         elif cigar_op in {CigarOp.INSERT, CigarOp.SOFT_CLIP, CigarOp.HARD_CLIP, CigarOp.PAD}:
             pass
-        #deletion
+        # deletion
         elif cigar_op == CigarOp.DELETE:
             adj_position = pos - min_idx
             if adj_position >= 0 and adj_position < len(depths):
@@ -203,16 +207,20 @@ def getDepthsFromBam(
 
         normalized_chrom = _normalize_reference_name(chrom)
         if normalized_chrom not in chrom_map:
-            sys.stderr.write(f"Chromosome {chrom} not found in bamfile\n")
-            return numpy.empty(0), {}
+            chrom_display = (
+                chrom.decode("utf-8", errors="replace") if isinstance(chrom, bytes) else chrom
+            )
+            sys.stderr.write(f"Chromosome {chrom_display} not found in bamfile\n")
+            return numpy.empty(0, dtype=int), {}
 
-        depths = numpy.zeros(end - start + 1, int)
-        junctions = defaultdict(int)
+        depths: DepthArray = numpy.zeros(end - start + 1, dtype=int)
+        junctions: defaultdict[tuple[int, int], int] = defaultdict(int)
         fetch_start = max(0, start - 1)
         fetch_end = end
         for read in bam_stream.fetch(chrom_map[normalized_chrom], fetch_start, fetch_end):
             processRead(read, depths, junctions, start - 1, end)
-    return depths, junctions
+    return depths, dict(junctions)
+
 
 def getDepthsFromBamfiles(
     gene: GeneBounds,
@@ -253,12 +261,10 @@ def getDepthsFromBamfiles(
 
     """
     factor1djs = [
-        getDepthsFromBam(bamfile, gene.chrom, gene.minpos, gene.maxpos)
-        for bamfile in f1files
+        getDepthsFromBam(bamfile, gene.chrom, gene.minpos, gene.maxpos) for bamfile in f1files
     ]
     factor2djs = [
-        getDepthsFromBam(bamfile, gene.chrom, gene.minpos, gene.maxpos)
-        for bamfile in f2files
+        getDepthsFromBam(bamfile, gene.chrom, gene.minpos, gene.maxpos) for bamfile in f2files
     ]
     factor1depths = numpy.array([entry[0] for entry in factor1djs])
     factor2depths = numpy.array([entry[0] for entry in factor2djs])

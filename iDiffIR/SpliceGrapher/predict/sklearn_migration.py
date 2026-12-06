@@ -10,7 +10,7 @@ import zipfile
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Protocol, TypedDict, TypeVar
+from typing import Protocol, TypedDict, TypeVar, cast
 
 import numpy as np
 
@@ -261,7 +261,7 @@ def build_pipeline(config: ClassifierConfig, include_scaler: bool) -> SequenceCl
             ),
         )
     )
-    return Pipeline(steps)
+    return cast(SequenceClassifier, Pipeline(steps))
 
 
 def train_and_score(
