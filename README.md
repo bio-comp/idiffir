@@ -2,72 +2,63 @@
 
 iDiffIR identifies differential intron retention from RNA-seq data.
 
-## Python support
+## Python Support
 
-Python 2 is **formally dropped**. This project supports Python:
+iDiffIR targets **CPython 3.14** (`requires-python = ">=3.14,<3.15"`). Earlier Python series (2.x and 3.9–3.13) are not supported.
 
-- 3.10
-- 3.11
-- 3.12
+## Installation and Development with `uv`
 
-## Installation and development with `uv`
-
-### One-time setup
+### Locked Setup
 
 ```bash
-uv sync --group dev
+uv sync --locked --group dev
 ```
 
-This creates/uses a local virtual environment and installs project + development dependencies from `uv.lock`.
+This creates the project virtual environment and installs pinned runtime and development dependencies from `uv.lock`.
 
-### Run tests
+### Verification Commands
 
 ```bash
-uv run pytest
+uv lock --check
+uv run --no-sync python -W error::SyntaxWarning -m compileall -f -q iDiffIR scripts tests
+uv run --no-sync ruff check --no-fix .
+uv run --no-sync ruff format --check .
+uv run --no-sync mypy iDiffIR scripts tests
+uv run --no-sync pytest -m "not performance" --cov --cov-report=term
+uv build --wheel
 ```
 
-### Run project scripts/tools
-
-Use `uv run` for project commands, for example:
+### Local Git Hooks (`prek`)
 
 ```bash
-uv run python scripts/idiffir.py --help
+prek validate-config
+prek install --hook-type pre-commit --hook-type pre-push
 ```
 
-Use `uv tool` for standalone CLI tools that are not project dependencies, for example:
+`pre-commit` runs fast staged Ruff lint/format checks; `pre-push` invokes `scripts/check_before_push.py`.
 
-```bash
-uv tool run ruff --version
-```
+### Structured Diagnostics (Non-Exporting Logfire)
 
-## Contributing
+iDiffIR configures Logfire for local non-exporting structured diagnostics by default (`send_to_logfire=False` even if external tokens exist in the environment). Layered environment settings use the `IDIFFIR_` prefix (e.g., `IDIFFIR_LOG_LEVEL=debug`, `IDIFFIR_CONSOLE_LOGGING=true`).
 
-Contribution guidelines are in `CONTRIBUTING.md`.
-Community expectations are in `CODE_OF_CONDUCT.md`.
+## Packaging & Licensing
 
-## Packaging
-
-The project uses PEP 621 metadata in `pyproject.toml`.
-
-Runtime dependencies are declared in `project.dependencies`, with optional groups in:
-
-- `[dependency-groups].dev`
+- Packaging uses PEP 621 metadata in `pyproject.toml` with `hatchling`.
+- iDiffIR is distributed under the GNU GPLv3; see `LICENSE`.
+- Embedded legacy SpliceGrapher components carry a separate LGPL notice under `iDiffIR/SpliceGrapher/LICENSE`.
 
 ## Documentation
 
 - Project docs source lives under `doc/`.
-- Read the Docs hosting is tracked in backlog issue `#47`.
-
-## License
-
-This project is distributed under the GNU GPL; see `LICENSE`.
+- Read the Docs hosting is tracked in Issue `#47`.
 
 ## Release Notes
 
-### 0.3.2
+### 0.4.0 (In Progress — Issue #63)
 
-- Hardened legacy CLI scripts to avoid import-time argument parsing and side effects.
-- Added smoke coverage for all script `--help` entrypoints and no-side-effect checks.
-- Added strict compile gate (`-W error::SyntaxWarning`) in tests and CI.
-- Cleaned remaining invalid escape sequences that blocked strict compile checks.
-- Aligned runtime package version with `pyproject.toml`.
+- Hard cutover to CPython 3.14 with locked `uv` synchronization (`pysam>=0.24.1` / HTSlib 1.24).
+- Added Pydantic v2 boundary models (`iDiffIR/config.py`, `model_schema.py`, `SpliceSiteModelMetadata`) and non-exporting Logfire observability (`iDiffIR/observability.py`).
+- Fixed Python 3 `filter` iterator exhaustion in `iDiffIR/Stat.py` junction sums.
+- Replaced unbounded blocking `Queue.get()` loops in `iDiffIR/Stat.py` with managed worker lifecycle execution (`iDiffIR/execution.py`).
+- Replaced `skops` auto-trust with an explicit version-qualified type allowlist and added ZIP/config path-containment checks in `sklearn_migration.py`.
+- Added strict invalid-BAM validation (zero mapped reads, missing index, disjoint chromosomes) and CPython 3.14 SQLite connection cleanup.

@@ -406,35 +406,39 @@ def getValidChromosomes(nspace):
 def getNormFactors(nspace):
     f1Cnts = []
     f2Cnts = []
-    try:
-        for path in nspace.factor1bamfiles:
-            with pysam.AlignmentFile(path, "rb") as bamfile:
-                mapped = int(bamfile.mapped)
-                if mapped <= 0:
-                    raise ValueError(
-                        f"BAM file '{path}' contains zero mapped reads; "
-                        "cannot compute library normalization factors."
-                    )
-                f1Cnts.append(mapped)
-        for path in nspace.factor2bamfiles:
-            with pysam.AlignmentFile(path, "rb") as bamfile:
-                mapped = int(bamfile.mapped)
-                if mapped <= 0:
-                    raise ValueError(
-                        f"BAM file '{path}' contains zero mapped reads; "
-                        "cannot compute library normalization factors."
-                    )
-                f2Cnts.append(mapped)
-        mVal = max(f1Cnts + f2Cnts)
-        f1LNorm = [mVal / float(x) for x in f1Cnts]
-        f2LNorm = [mVal / float(x) for x in f2Cnts]
-    except ValueError as exc:
-        if "index" in str(exc).lower() or "could not retrieve" in str(exc).lower():
-            emit_exception("idiffir_unindexed_bam", exc)
-            seps = "*" * 41
-            sys.exit(f"{seps}\n Make sure bamfiles are indexed--exiting\n{seps}")
-        emit_exception("idiffir_invalid_bam_input", exc)
-        sys.exit(f"Invalid BAM input: {exc}")
+    for path in nspace.factor1bamfiles:
+        with pysam.AlignmentFile(path, "rb") as bamfile:
+            if not bamfile.has_index():
+                emit_event("idiffir_unindexed_bam", level="error", bam_path=str(path))
+                seps = "*" * 41
+                sys.exit(f"{seps}\n Make sure bamfiles are indexed--exiting\n{seps}")
+            mapped = int(bamfile.mapped)
+            if mapped <= 0:
+                err = ValueError(
+                    f"BAM file '{path}' contains zero mapped reads; "
+                    "cannot compute library normalization factors."
+                )
+                emit_exception("idiffir_invalid_bam_input", err, bam_path=str(path))
+                sys.exit(f"Invalid BAM input: {err}")
+            f1Cnts.append(mapped)
+    for path in nspace.factor2bamfiles:
+        with pysam.AlignmentFile(path, "rb") as bamfile:
+            if not bamfile.has_index():
+                emit_event("idiffir_unindexed_bam", level="error", bam_path=str(path))
+                seps = "*" * 41
+                sys.exit(f"{seps}\n Make sure bamfiles are indexed--exiting\n{seps}")
+            mapped = int(bamfile.mapped)
+            if mapped <= 0:
+                err = ValueError(
+                    f"BAM file '{path}' contains zero mapped reads; "
+                    "cannot compute library normalization factors."
+                )
+                emit_exception("idiffir_invalid_bam_input", err, bam_path=str(path))
+                sys.exit(f"Invalid BAM input: {err}")
+            f2Cnts.append(mapped)
+    mVal = max(f1Cnts + f2Cnts)
+    f1LNorm = [mVal / float(x) for x in f1Cnts]
+    f2LNorm = [mVal / float(x) for x in f2Cnts]
     return f1LNorm, f2LNorm
 
 def main():
