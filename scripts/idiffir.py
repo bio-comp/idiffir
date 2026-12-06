@@ -333,6 +333,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             except ValueError as exc:
                 sys.exit(f"Invalid BAM input: {exc}")
 
+            if config.outdir.is_symlink():
+                sys.exit(
+                    f"Unsafe output directory: refusing to write inside symlink '{config.outdir}'."
+                )
+            if (config.outdir / "lists").is_symlink():
+                sys.exit(
+                    "Unsafe output directory: refusing to write inside symlink "
+                    f"'{config.outdir / 'lists'}'."
+                )
             (config.outdir / "lists").mkdir(parents=True, exist_ok=True)
             writeStatus("Loading models", config.verbose)
             catalog = load_annotations(

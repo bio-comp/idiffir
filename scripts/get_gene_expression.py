@@ -10,7 +10,13 @@ from pathlib import Path
 
 import numpy
 
-from iDiffIR.annotation import load_annotations, validate_reference_compatibility
+from iDiffIR.annotation import (
+    EvidenceAvailability,
+    ensure_safe_output_target,
+    load_annotations,
+    safe_write_text,
+    validate_reference_compatibility,
+)
 from iDiffIR.BamfileIO import getDepthsFromBamfiles, validate_bam_inputs
 from iDiffIR.IntronModel import makeModels
 
@@ -53,58 +59,65 @@ def compute_gene_expression_table(
         if not path.is_file():
             raise FileNotFoundError(f"Required input file not found: {path}")
 
-    if outfile.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlink output file: '{outfile}'.")
+    ensure_safe_output_target(outfile)
     preflight = validate_bam_inputs(factor1_bams, factor2_bams)
-    outfile.parent.mkdir(parents=True, exist_ok=True)
     catalog = load_annotations(genemodel, outdir=outfile.parent)
-    validate_reference_compatibility(
+    compat = validate_reference_compatibility(
         catalog=catalog,
         reference_contigs=preflight.contig_lengths,
         source_label="BAM",
     )
     gene_records = makeModels(catalog, None, verbose=verbose, exonic=False, procs=1)
 
-    with outfile.open("w", encoding="utf-8") as handle:
-        handle.write("geneID\tf1Exp_gene\tf2Exp_gene\tf1Exp_IR\tf2Exp_IR\n")
-        for gene in gene_records:
-            f1_ev, f2_ev, _f1_j, _f2_j = getDepthsFromBamfiles(gene, factor1_bams, factor2_bams)
-            if f1_ev.size == 0 or f2_ev.size == 0:
-                continue
-            f1_c = numpy.array(
-                [
-                    [float(f1_ev[i][s : (e + 1)].mean()) for s, e in gene.exonsI]
-                    for i in range(len(f1_ev))
-                ]
-            ).mean(0)
-            f2_c = numpy.array(
-                [
-                    [float(f2_ev[i][s : (e + 1)].mean()) for s, e in gene.exonsI]
-                    for i in range(len(f2_ev))
-                ]
-            ).mean(0)
-            f1_depth = float(numpy.mean(f1_c))
-            f2_depth = float(numpy.mean(f2_c))
+    lines: list[str] = ["geneID\tf1Exp_gene\tf2Exp_gene\tf1Exp_IR\tf2Exp_IR\tstatus\n"]
+    for gene in gene_records:
+        if gene.chrom not in compat.assessable_contigs:
+            lines.append(
+                f"{gene.gid}\t-\t-\t-\t-\t{EvidenceAvailability.MISSING_REFERENCE_CONTIG.value}\n"
+            )
+            continue
+        f1_ev, f2_ev, _f1_j, _f2_j = getDepthsFromBamfiles(gene, factor1_bams, factor2_bams)
+        if f1_ev.size == 0 or f2_ev.size == 0 or not gene.exonsI:
+            lines.append(f"{gene.gid}\t-\t-\t-\t-\tunassessable\n")
+            continue
+        f1_c = numpy.array(
+            [
+                [float(f1_ev[i][s : (e + 1)].mean()) for s, e in gene.exonsI]
+                for i in range(len(f1_ev))
+            ]
+        ).mean(0)
+        f2_c = numpy.array(
+            [
+                [float(f2_ev[i][s : (e + 1)].mean()) for s, e in gene.exonsI]
+                for i in range(len(f2_ev))
+            ]
+        ).mean(0)
+        f1_depth = float(numpy.mean(f1_c))
+        f2_depth = float(numpy.mean(f2_c))
 
-            ires1: list[float] = []
-            ires2: list[float] = []
-            for idx, (s, e) in enumerate(gene.introns):
-                if gene.retained[idx] and e > s:
-                    ires1.append(
-                        float(numpy.mean([float(f1_ev[r][s:e].mean()) for r in range(len(f1_ev))]))
-                    )
-                    ires2.append(
-                        float(numpy.mean([float(f2_ev[r][s:e].mean()) for r in range(len(f2_ev))]))
-                    )
-
-            if ires1:
-                handle.write(
-                    f"{gene.gid}\t{f1_depth:f}\t{f2_depth:f}\t"
-                    f"{float(numpy.mean(ires1)):f}\t{float(numpy.mean(ires2)):f}\n"
+        ires1: list[float] = []
+        ires2: list[float] = []
+        for idx, (s, e) in enumerate(gene.introns):
+            if gene.retained[idx] and e > s:
+                ires1.append(
+                    float(numpy.mean([float(f1_ev[r][s:e].mean()) for r in range(len(f1_ev))]))
                 )
-            else:
-                handle.write(f"{gene.gid}\t{f1_depth:f}\t{f2_depth:f}\t-\t-\n")
-    return outfile
+                ires2.append(
+                    float(numpy.mean([float(f2_ev[r][s:e].mean()) for r in range(len(f2_ev))]))
+                )
+
+        if ires1:
+            lines.append(
+                f"{gene.gid}\t{f1_depth:f}\t{f2_depth:f}\t"
+                f"{float(numpy.mean(ires1)):f}\t{float(numpy.mean(ires2)):f}\t"
+                f"{EvidenceAvailability.ASSESSED.value}\n"
+            )
+        else:
+            lines.append(
+                f"{gene.gid}\t{f1_depth:f}\t{f2_depth:f}\t-\t-\t"
+                f"{EvidenceAvailability.ASSESSED.value}\n"
+            )
+    return safe_write_text(outfile, "".join(lines))
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import gzip
 import sys
 from argparse import ArgumentParser
 from collections import defaultdict
@@ -15,6 +14,7 @@ from pathlib import Path
 import numpy
 import pysam
 
+from iDiffIR.annotation import safe_write_gzip_text
 from iDiffIR.BamfileIO import DepthArray, JunctionCounts, processRead
 
 
@@ -67,21 +67,20 @@ def _write_chromosome_outputs(
     chrom_key = _safe_chrom_stem(chromosome, disambiguate=disambiguate)
     cnt_path = outdir / f"{chrom_key}.cnt.gz"
     jct_path = outdir / f"{chrom_key}.jct.gz"
-    for target in (cnt_path, jct_path):
-        if target.is_symlink():
-            raise ValueError(f"Refusing to overwrite symlink output file: '{target}'.")
-    with gzip.open(cnt_path, "wt", encoding="utf-8") as cnt_out:
-        cnt_out.write(" ".join(str(int(val)) for val in depths))
-        cnt_out.write("\n")
-    with gzip.open(jct_path, "wt", encoding="utf-8") as jct_out:
-        for (start, end), count in sorted(junctions.items()):
-            jct_out.write(f"{start}\t{end}\t{count}\n")
+    cnt_text = " ".join(str(int(val)) for val in depths) + "\n"
+    jct_text = "".join(
+        f"{start}\t{end}\t{count}\n" for (start, end), count in sorted(junctions.items())
+    )
+    safe_write_gzip_text(cnt_path, cnt_text, base_dir=outdir)
+    safe_write_gzip_text(jct_path, jct_text, base_dir=outdir)
 
 
 def extract_bam_depths(bam_path: Path, outdir: Path, *, verbose: bool = False) -> list[str]:
     """Write ``<chrom>.cnt.gz`` and ``<chrom>.jct.gz`` for each contig with reads."""
     if not bam_path.is_file():
         raise FileNotFoundError(f"BAM file not found: {bam_path}")
+    if outdir.is_symlink():
+        raise ValueError(f"Refusing to write depths inside symlink directory: '{outdir}'.")
     outdir.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
 

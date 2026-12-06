@@ -25,7 +25,13 @@ import numpy.typing as npt
 import pysam
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from iDiffIR.annotation import compute_file_sha256, reverse_complement
+from iDiffIR.annotation import (
+    compute_file_sha256,
+    ensure_safe_output_target,
+    reverse_complement,
+    safe_write_bytes,
+    safe_write_text,
+)
 
 SCHEMA_VERSION: Literal["1"] = "1"
 
@@ -359,9 +365,8 @@ def _safe_extract_zip(archive_path: Path, destination: Path) -> None:
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
                 continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with bundle.open(info, "r") as src, target.open("wb") as dst:
-                dst.write(src.read())
+            with bundle.open(info, "r") as src:
+                safe_write_bytes(target, src.read(), base_dir=resolved_dest)
 
 
 class SpliceSiteSvmModel:
@@ -449,9 +454,10 @@ class SpliceSiteSvmModel:
         import skops.io as skops_io
         from sklearn import __version__ as sklearn_version
 
-        artifact_path.parent.mkdir(parents=True, exist_ok=True)
-        metadata_path.parent.mkdir(parents=True, exist_ok=True)
-        skops_io.dump(self._pipeline, str(artifact_path))
+        ensure_safe_output_target(artifact_path)
+        ensure_safe_output_target(metadata_path)
+        payload = bytes(skops_io.dumps(self._pipeline))
+        safe_write_bytes(artifact_path, payload)
         artifact_digest = compute_file_sha256(artifact_path)
         persisted_meta = self.metadata.model_copy(
             update={
@@ -461,23 +467,22 @@ class SpliceSiteSvmModel:
             }
         )
         self.metadata = persisted_meta
-        metadata_path.write_text(
-            persisted_meta.model_dump_json(indent=2) + "\n",
-            encoding="utf-8",
-        )
+        safe_write_text(metadata_path, persisted_meta.model_dump_json(indent=2) + "\n")
         return persisted_meta
 
     def save_bundle_archive(self, archive_path: Path, *, stem: str = "model") -> Path:
         """Package model artifact and sidecar metadata into a self-contained ZIP bundle."""
-        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_safe_output_target(archive_path)
         with tempfile.TemporaryDirectory(prefix="idiffir_clf_pack_") as tmp_dir:
             tmp_root = Path(tmp_dir)
             art = tmp_root / f"{stem}.skops"
             meta = tmp_root / f"{stem}.metadata.json"
+            staged_zip = tmp_root / f"{stem}.zip"
             self.save(artifact_path=art, metadata_path=meta)
-            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+            with zipfile.ZipFile(staged_zip, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
                 bundle.write(art, arcname=art.name)
                 bundle.write(meta, arcname=meta.name)
+            safe_write_bytes(archive_path, staged_zip.read_bytes())
         return archive_path
 
     @classmethod

@@ -15,13 +15,21 @@ dependency.
 
 from __future__ import annotations
 
-import os
+import io
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
-from iDiffIR.annotation import AnnotationCatalog, Exon, Gene, Strand, Transcript
+from iDiffIR.annotation import (
+    AnnotationCatalog,
+    Exon,
+    Gene,
+    Strand,
+    Transcript,
+    ensure_safe_output_target,
+    safe_write_text,
+)
 from iDiffIR.splice_core.graph import GeneSpliceGraph, Span, build_gene_splice_graph
 
 SETriplet = tuple[Span, Span, Span]
@@ -368,14 +376,17 @@ def makeModels(
     """Build reduced intron or exon models for all genes in ``catalog``."""
     del verbose, procs
     models: list[IntronModel] = []
+    out_base: Path | None = None
+    cluster_path: Path | None = None
     if outdir is not None:
-        cluster_path = Path(outdir) / "lists" / "geneClusters.txt"
-        cluster_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path = cluster_path
-    else:
-        target_path = Path(os.devnull)
+        out_base = Path(outdir)
+        cluster_path = out_base / "lists" / "geneClusters.txt"
+        ensure_safe_output_target(cluster_path, base_dir=out_base)
 
-    with target_path.open("w", encoding="utf-8") as handle:
-        for cluster, is_exonic in geneClusters(catalog, exonic=exonic):
-            models.extend(procCluster(cluster, exonic=is_exonic, cluster_file_handle=handle))
+    cluster_buffer = io.StringIO()
+    for cluster, is_exonic in geneClusters(catalog, exonic=exonic):
+        models.extend(procCluster(cluster, exonic=is_exonic, cluster_file_handle=cluster_buffer))
+
+    if cluster_path is not None and out_base is not None:
+        safe_write_text(cluster_path, cluster_buffer.getvalue(), base_dir=out_base)
     return models

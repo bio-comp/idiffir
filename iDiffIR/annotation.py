@@ -13,7 +13,10 @@ one-to-one match and rejects ambiguity.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import os
+import secrets
 import tempfile
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -608,29 +611,63 @@ def reconcile_assembly_declaration(
     return "unknown", "unresolved"
 
 
+class EvidenceAvailability(StrEnum):
+    """Distinguishes measured alignment evidence from unavailable genomic evidence."""
+
+    ASSESSED = "assessed"
+    NO_ALIGNMENT_PROVIDED = "no_alignment_provided"
+    MISSING_REFERENCE_CONTIG = "missing_reference_contig"
+
+
+@dataclass(frozen=True)
+class ReferenceCompatibilityReport:
+    """Explicit partition of annotated contigs against an authoritative reference dictionary."""
+
+    assessable_contigs: frozenset[str]
+    missing_annotation_contigs: frozenset[str]
+    unannotated_reference_contigs: frozenset[str]
+    reference_contigs: dict[str, int]
+
+    @property
+    def is_complete(self) -> bool:
+        """Return True when every annotated contig is present in the reference dictionary."""
+        return not self.missing_annotation_contigs
+
+    @property
+    def has_assessable_contigs(self) -> bool:
+        """Return True when at least one annotated contig is present in the reference."""
+        return bool(self.assessable_contigs)
+
+
 def validate_reference_compatibility(
     *,
     catalog: AnnotationCatalog,
     reference_contigs: Mapping[str, int],
     source_label: str = "reference",
-) -> None:
+) -> ReferenceCompatibilityReport:
     """Validate annotation contigs and gene bounds against authoritative reference lengths.
 
+    - Preserves exact case-sensitive contig identifiers.
     - Rejects ambiguous case-only contig collisions between annotation and reference.
-    - Rejects any annotated gene or exon whose 1-based coordinates exceed the
-      authoritative reference contig length before measurement begins.
+    - Rejects any annotated gene whose 1-based coordinates exceed the authoritative
+      reference contig length before measurement begins.
+    - Returns a :class:`ReferenceCompatibilityReport` explicitly partitioning
+      assessable contigs from contigs absent in the reference dictionary.
     """
     ref_names = list(reference_contigs.keys())
     ref_set = set(ref_names)
+    assessable: set[str] = set()
+    missing: set[str] = set()
+
     for chrom in catalog.chromosomes:
         if chrom not in ref_set:
-            # Check for ambiguous case-only collision against reference headers
             matches = sorted(name for name in ref_names if name.lower() == chrom.lower())
             if len(matches) > 1:
                 raise ValueError(
                     f"Ambiguous contig '{chrom}' in annotation matches multiple {source_label} "
                     f"contigs: {matches}."
                 )
+            missing.add(chrom)
             continue
 
         contig_len = int(reference_contigs[chrom])
@@ -640,6 +677,15 @@ def validate_reference_compatibility(
                     f"Gene '{gene.gene_id}' coordinates [{gene.start}, {gene.end}] on contig "
                     f"'{chrom}' exceed {source_label} contig length {contig_len}."
                 )
+        assessable.add(chrom)
+
+    unannotated = ref_set - set(catalog.chromosomes)
+    return ReferenceCompatibilityReport(
+        assessable_contigs=frozenset(assessable),
+        missing_annotation_contigs=frozenset(missing),
+        unannotated_reference_contigs=frozenset(unannotated),
+        reference_contigs={str(k): int(v) for k, v in reference_contigs.items()},
+    )
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -649,6 +695,88 @@ def compute_file_sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(65536), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def ensure_safe_output_target(target: Path, *, base_dir: Path | None = None) -> Path:
+    """Validate that ``target`` is not a symlink and stays strictly inside ``base_dir``."""
+    if base_dir is not None:
+        if base_dir.is_symlink():
+            raise ValueError(f"Refusing to write inside symlink directory: '{base_dir}'.")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        resolved_base = base_dir.resolve()
+        current = target
+        while True:
+            if current.is_symlink():
+                raise ValueError(f"Refusing to write through symlink path: '{current}'.")
+            if current == base_dir or current.parent == current:
+                break
+            try:
+                if current.resolve() == resolved_base:
+                    break
+            except OSError:
+                pass
+            current = current.parent
+        parent_resolved = target.parent.resolve()
+        if not parent_resolved.is_relative_to(resolved_base):
+            raise ValueError(f"Refusing to write output outside '{resolved_base}': '{target}'.")
+    else:
+        if target.is_symlink():
+            raise ValueError(f"Refusing to write through symlink path: '{target}'.")
+        if target.parent.is_symlink():
+            raise ValueError(f"Refusing to write inside symlink directory: '{target.parent}'.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+    if target.exists() and not target.is_file():
+        raise ValueError(f"Refusing to overwrite non-regular destination: '{target}'.")
+    return target
+
+
+def safe_write_bytes(
+    target: Path,
+    content: bytes,
+    *,
+    base_dir: Path | None = None,
+) -> Path:
+    """Atomically write bytes without following symlinks or escaping ``base_dir``."""
+    checked = ensure_safe_output_target(target, base_dir=base_dir)
+    checked.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = checked.parent / f".{checked.name}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), flags, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+        if checked.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink destination: '{checked}'.")
+        os.replace(tmp_path, checked)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return checked
+
+
+def safe_write_text(
+    target: Path,
+    content: str,
+    *,
+    base_dir: Path | None = None,
+) -> Path:
+    """Atomically write UTF-8 text without following symlinks or escaping ``base_dir``."""
+    return safe_write_bytes(target, content.encode("utf-8"), base_dir=base_dir)
+
+
+def safe_write_gzip_text(
+    target: Path,
+    content: str,
+    *,
+    base_dir: Path | None = None,
+) -> Path:
+    """Atomically write deterministic gzip-compressed UTF-8 text without following symlinks."""
+    payload = gzip.compress(content.encode("utf-8"), mtime=0)
+    return safe_write_bytes(target, payload, base_dir=base_dir)
 
 
 def reverse_complement(sequence: str) -> str:
@@ -1197,13 +1325,7 @@ def _iter_transcript_introns(gene: Gene) -> Iterator[tuple[str, int, Intron]]:
 
 def write_intron_cache(catalog: AnnotationCatalog, outdir: Path) -> Path:
     """Write deterministic 0-based half-open BED intron cache under ``outdir/.idiffir_cache``."""
-    cache_dir = outdir / ".idiffir_cache"
-    if cache_dir.is_symlink():
-        raise ValueError(f"Refusing to write intron cache through symlink directory: '{cache_dir}'")
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    cache_path = cache_dir / "idiffir_introns.bed"
-    if cache_path.is_symlink():
-        raise ValueError(f"Refusing to overwrite symlink intron cache file: '{cache_path}'")
+    cache_path = outdir / ".idiffir_cache" / "idiffir_introns.bed"
     lines: list[str] = []
     for gene in catalog.all_genes():
         for transcript_id, index, intron in _iter_transcript_introns(gene):
@@ -1211,8 +1333,7 @@ def write_intron_cache(catalog: AnnotationCatalog, outdir: Path) -> Path:
                 f"{gene.chrom}\t{intron.zero_based_start}\t{intron.zero_based_end}\t"
                 f"{gene.gene_id}\t{transcript_id}\t{gene.strand.value}\tintron_{index}\n"
             )
-    cache_path.write_text("".join(lines), encoding="utf-8")
-    return cache_path
+    return safe_write_text(cache_path, "".join(lines), base_dir=outdir)
 
 
 def load_annotations(

@@ -17,7 +17,9 @@ import pysam
 
 from iDiffIR.annotation import (
     AnnotationCatalog,
+    EvidenceAvailability,
     Gene,
+    ReferenceCompatibilityReport,
     Strand,
     load_annotations,
     validate_reference_compatibility,
@@ -71,17 +73,19 @@ class IntronSupport:
     donor_position: int
     acceptor_position: int
     annotation_support: int = 0
-    junction_support: int = 0
-    retained_support: int = 0
+    junction_support: int | None = None
+    retained_support: int | None = None
+    evidence_availability: EvidenceAvailability = EvidenceAvailability.NO_ALIGNMENT_PROVIDED
     source: str = "annotated"
 
 
 @dataclass(frozen=True)
 class SpliceGraphContext:
-    """Container for a splice DAG and per-intron support metrics."""
+    """Container for a splice DAG, per-intron support metrics, and reference assessability."""
 
     graph: nx.DiGraph
     introns: tuple[IntronSupport, ...]
+    reference_compatibility: ReferenceCompatibilityReport | None = None
 
 
 @dataclass(frozen=True)
@@ -350,13 +354,15 @@ def build_splice_graph(
                         intron_end=intron_end,
                         intron_key=intron_key,
                         annotation_support=1,
-                        junction_support=0,
-                        retained_support=0,
+                        junction_support=None,
+                        retained_support=None,
+                        evidence_availability=EvidenceAvailability.NO_ALIGNMENT_PROVIDED.value,
                         transcript_ids={transcript_id},
                     )
 
+    reference_compatibility: ReferenceCompatibilityReport | None = None
     if alignment_path is not None:
-        _apply_alignment_support(
+        reference_compatibility = _apply_alignment_support(
             alignment_path=Path(alignment_path),
             catalog=catalog,
             intron_by_key=intron_by_key,
@@ -373,7 +379,11 @@ def build_splice_graph(
             key=lambda item: (item.chrom, item.gene_id, item.intron_start, item.intron_end),
         )
     )
-    return SpliceGraphContext(graph=graph, introns=introns)
+    return SpliceGraphContext(
+        graph=graph,
+        introns=introns,
+        reference_compatibility=reference_compatibility,
+    )
 
 
 def _apply_alignment_support(
@@ -383,52 +393,86 @@ def _apply_alignment_support(
     intron_by_key: dict[IntronKey, IntronSupport],
     intron_to_edges: dict[IntronKey, list[tuple[NodeKey, NodeKey]]],
     graph: nx.DiGraph,
-) -> None:
-    """Populate junction and retained-read support from one SAM/BAM/CRAM file."""
-    introns_by_chrom: dict[str, list[IntronSupport]] = defaultdict(list)
-    introns_by_span: dict[tuple[str, int, int], list[IntronKey]] = defaultdict(list)
-    for intron_key, intron in intron_by_key.items():
-        introns_by_chrom[intron.chrom].append(intron)
-        introns_by_span[(intron.chrom, intron.intron_start, intron.intron_end)].append(intron_key)
+) -> ReferenceCompatibilityReport:
+    """Populate junction and retained-read support from one SAM/BAM/CRAM file.
 
-    for chrom in introns_by_chrom:
-        introns_by_chrom[chrom].sort(key=lambda intron: (intron.intron_start, intron.intron_end))
-
+    Introns on contigs present in the alignment reference dictionary are marked
+    :attr:`EvidenceAvailability.ASSESSED` and initialized to measured zero
+    before accumulating reads. Introns on contigs absent from the alignment
+    reference dictionary are marked
+    :attr:`EvidenceAvailability.MISSING_REFERENCE_CONTIG` with ``None`` support
+    counts so missing evidence is never conflated with measured zero.
+    """
     with pysam.AlignmentFile(
         str(alignment_path),
         _alignment_mode(alignment_path),
     ) as alignment_stream:
-        if catalog is not None and alignment_stream.references:
-            aln_meta = extract_alignment_contig_metadata(
-                alignment_stream, source_label=str(alignment_path)
-            )
-            validate_reference_compatibility(
+        aln_meta = (
+            extract_alignment_contig_metadata(alignment_stream, source_label=str(alignment_path))
+            if alignment_stream.references
+            else {}
+        )
+        ref_lengths = {name: meta.length for name, meta in aln_meta.items()}
+        if catalog is not None:
+            compat_report = validate_reference_compatibility(
                 catalog=catalog,
-                reference_contigs={name: m.length for name, m in aln_meta.items()},
+                reference_contigs=ref_lengths,
                 source_label=str(alignment_path),
             )
-        if not intron_by_key:
-            return
-        for read in alignment_stream.fetch(until_eof=True):
-            if read.is_unmapped or read.reference_id < 0:
-                continue
-            chrom = str(alignment_stream.get_reference_name(read.reference_id))
-            introns = introns_by_chrom.get(chrom)
-            if not introns:
-                continue
-            _update_junction_support(
-                read=read,
-                chrom=chrom,
-                introns_by_span=introns_by_span,
-                intron_by_key=intron_by_key,
+            assessable_contigs = compat_report.assessable_contigs
+        else:
+            ref_set = frozenset(ref_lengths.keys())
+            ann_chroms = frozenset(intron.chrom for intron in intron_by_key.values())
+            assessable_contigs = ann_chroms & ref_set
+            compat_report = ReferenceCompatibilityReport(
+                assessable_contigs=assessable_contigs,
+                missing_annotation_contigs=ann_chroms - ref_set,
+                unannotated_reference_contigs=ref_set - ann_chroms,
+                reference_contigs=ref_lengths,
             )
-            _update_retained_support(read=read, introns=introns)
+
+        introns_by_chrom: dict[str, list[IntronSupport]] = defaultdict(list)
+        introns_by_span: dict[tuple[str, int, int], list[IntronKey]] = defaultdict(list)
+        for intron_key, intron in intron_by_key.items():
+            if intron.chrom in assessable_contigs:
+                intron.evidence_availability = EvidenceAvailability.ASSESSED
+                intron.junction_support = 0
+                intron.retained_support = 0
+                introns_by_chrom[intron.chrom].append(intron)
+                introns_by_span[(intron.chrom, intron.intron_start, intron.intron_end)].append(
+                    intron_key
+                )
+            else:
+                intron.evidence_availability = EvidenceAvailability.MISSING_REFERENCE_CONTIG
+                intron.junction_support = None
+                intron.retained_support = None
+
+        for chrom in introns_by_chrom:
+            introns_by_chrom[chrom].sort(key=lambda item: (item.intron_start, item.intron_end))
+
+        if introns_by_chrom:
+            for read in alignment_stream.fetch(until_eof=True):
+                if read.is_unmapped or read.reference_id < 0:
+                    continue
+                chrom = str(alignment_stream.get_reference_name(read.reference_id))
+                introns = introns_by_chrom.get(chrom)
+                if not introns:
+                    continue
+                _update_junction_support(
+                    read=read,
+                    chrom=chrom,
+                    introns_by_span=introns_by_span,
+                    intron_by_key=intron_by_key,
+                )
+                _update_retained_support(read=read, introns=introns)
 
     for intron_key, intron in intron_by_key.items():
         for upstream_key, downstream_key in intron_to_edges[intron_key]:
             edge = graph[upstream_key][downstream_key]
             edge["junction_support"] = intron.junction_support
             edge["retained_support"] = intron.retained_support
+            edge["evidence_availability"] = intron.evidence_availability.value
+    return compat_report
 
 
 def _update_junction_support(
@@ -447,7 +491,9 @@ def _update_junction_support(
             intron_start = ref_pos
             intron_end = ref_pos + op_length - 1
             for intron_key in introns_by_span.get((chrom, intron_start, intron_end), ()):
-                intron_by_key[intron_key].junction_support += 1
+                target = intron_by_key[intron_key]
+                if target.junction_support is not None:
+                    target.junction_support += 1
             ref_pos += op_length
             continue
         if cigar_op in REFERENCE_ADVANCING_OPS:
@@ -474,7 +520,8 @@ def _update_retained_support(*, read: pysam.AlignedSegment, introns: list[Intron
             intron_start=intron.intron_start,
             intron_end=intron.intron_end,
         ):
-            intron.retained_support += 1
+            if intron.retained_support is not None:
+                intron.retained_support += 1
 
 
 def _spans_intron(
