@@ -111,7 +111,7 @@ def run_wheel_scientific_smoke(*, forbidden_source_root: Path | None = None) -> 
             f"iDiffIR imported from source tree '{imported_path}' instead of installed wheel."
         )
 
-    venv_bin = Path(sys.executable).resolve().parent
+    venv_bin = Path(sys.executable).parent
     with tempfile.TemporaryDirectory(prefix="idiffir_wheel_sci_") as tmp_dir:
         work_dir = Path(tmp_dir)
         gff, bam_f1, bam_f2 = _build_deterministic_fixture(work_dir)
@@ -155,7 +155,7 @@ def run_wheel_scientific_smoke(*, forbidden_source_root: Path | None = None) -> 
             str(row["gene_id"]): float(row["log2_fold_change"])
             for row in bundle.events.filter(pl.col("status") == "tested").to_dicts()
         }
-        if not (by_gene["G_up"] < 0.0 and by_gene["G_down"] > 0.0):
+        if not (by_gene["G_up"] > 0.0 and by_gene["G_down"] < 0.0):
             raise RuntimeError(f"Expected opposite signed IR fold changes, observed {by_gene}")
 
         cli_spec_path = work_dir / "G_down.cli.genomespy.json"

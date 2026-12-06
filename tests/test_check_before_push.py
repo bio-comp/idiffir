@@ -106,3 +106,18 @@ def test_main_enforces_complete_stream_and_never_substitutes_head(
     # No --ref and no --from-stdin fails closed (exit 2) — NEVER substitutes HEAD
     assert check_before_push.main([]) == 2
     assert seen == []
+
+
+@pytest.mark.integration
+def test_wheel_scientific_smoke_runs_and_enforces_source_root_guard() -> None:
+    """Deterministic wheel scientific smoke runs end-to-end and rejects source-tree imports."""
+    from scripts import wheel_scientific_smoke
+
+    # Negative control: forbidding the active repo root must reject in-tree iDiffIR import.
+    with pytest.raises(RuntimeError, match="instead of installed wheel"):
+        wheel_scientific_smoke.run_wheel_scientific_smoke(
+            forbidden_source_root=check_before_push.ROOT
+        )
+
+    # Full deterministic scientific fixture (without source-root restriction inside repo venv).
+    wheel_scientific_smoke.run_wheel_scientific_smoke(forbidden_source_root=None)
