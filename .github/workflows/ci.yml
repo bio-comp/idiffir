@@ -5,50 +5,43 @@ on:
   pull_request:
 
 jobs:
-  test:
+  verify:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.14"]
-
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          enable-cache: true
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v3
+      - name: Install CPython 3.14
+        run: uv python install "3.14"
 
-      - name: Verify lockfile freshness and sync locked dev environment
+      - name: Verify lockfile and install locked dev environment
         run: |
           uv lock --check
           uv sync --locked --group dev
 
-      - name: Compile gate (warnings as errors)
+      - name: Strict compile check
         run: uv run --no-sync python -W error::SyntaxWarning -m compileall -f -q iDiffIR scripts tests
 
-      - name: Ruff lint
-        run: uv run --no-sync ruff check --no-fix .
+      - name: Ruff lint and formatting check
+        run: |
+          uv run --no-sync ruff check --no-fix .
+          uv run --no-sync ruff format --check .
 
-      - name: Ruff format check
-        run: uv run --no-sync ruff format --check .
-
-      - name: MyPy static type check
+      - name: Strict Mypy type check
         run: uv run --no-sync mypy iDiffIR scripts tests
 
-      - name: Build wheel (reproducibly constrained)
-        run: uv build --wheel --no-build-isolation
+      - name: Pytest and branch/subprocess coverage (>=85%)
+        run: uv run --no-sync pytest -m "not performance" --cov
 
-      - name: Validate locked wheel install outside source tree
+      - name: Build reproducible wheel and run outside-tree scientific smoke (no SpliceGrapher/matplotlib)
         run: |
+          uv build --wheel --no-build-isolation
           uv export --locked --no-dev --no-hashes --no-emit-project > /tmp/idiffir-constraints.txt
-          uv venv /tmp/idiffir-wheel-venv --python ${{ matrix.python-version }}
-          uv pip install --python /tmp/idiffir-wheel-venv/bin/python -c /tmp/idiffir-constraints.txt --force-reinstall dist/*.whl
-          (cd /tmp && /tmp/idiffir-wheel-venv/bin/python -c "import importlib.util, iDiffIR; assert importlib.util.find_spec('iDiffIR.SpliceGrapher') is None; assert importlib.util.find_spec('matplotlib') is None; print(iDiffIR.__version__)" && /tmp/idiffir-wheel-venv/bin/idiffir.py --help > /dev/null)
-
-      - name: Run non-performance tests with branch and subprocess coverage
-        run: uv run --no-sync pytest -m "not performance" --cov --cov-report=term --cov-report=xml
+          uv venv --python 3.14 /tmp/idiffir-wheel-venv
+          uv pip install --python /tmp/idiffir-wheel-venv/bin/python --constraint /tmp/idiffir-constraints.txt dist/*.whl
+          (cd /tmp && /tmp/idiffir-wheel-venv/bin/python -m scripts.wheel_scientific_smoke "${GITHUB_WORKSPACE}" && /tmp/idiffir-wheel-venv/bin/idiffir.py --help > /dev/null)

@@ -1,33 +1,52 @@
-"""Native typed genomic annotation and reference-sequence access for iDiffIR.
+"""Native typed genomic annotation, reference identity, and indexed FASTA access.
 
-All annotation coordinates in this module use explicit **1-based, closed**
-genomic intervals ``[start, end]`` matching GFF3/GTF conventions. BED exports
-and ``pysam`` fetches convert explicitly to **0-based, half-open** intervals.
+Replaces legacy SpliceGrapher GFF3/GTF parsing and FASTA readers with a
+standalone, explicitly typed Python 3.14 module backed by ``gffutils`` and
+``pysam``. All internal coordinates follow explicit 1-based closed genomic
+intervals ``[start, end]`` unless documented otherwise (for example, BED cache
+and GenomeSpy exports convert explicitly to 0-based half-open ``[start-1, end)``).
+
+Exact reference contig, gene, and transcript identifiers are preserved without
+silent case normalization; optional case-alias resolution requires an explicit
+one-to-one match and rejects ambiguity.
 """
 
 from __future__ import annotations
 
 import hashlib
-import shutil
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 
 import gffutils
 import pysam
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-GENE_FEATURE_TYPES: frozenset[str] = frozenset({"gene", "predicted_gene", "pseudogene"})
-TRANSCRIPT_FEATURE_TYPES: frozenset[str] = frozenset(
-    {"mrna", "transcript", "pseudogenic_transcript"}
+_GENE_FEATURE_TYPES = frozenset({"gene", "pseudogene", "ncrna_gene", "transposable_element_gene"})
+_TRANSCRIPT_FEATURE_TYPES = frozenset(
+    {
+        "mrna",
+        "transcript",
+        "lnc_rna",
+        "ncrna",
+        "rrna",
+        "trna",
+        "snrna",
+        "snorna",
+        "mirna",
+        "pseudogenic_transcript",
+    }
 )
-EXON_FEATURE_TYPES: frozenset[str] = frozenset({"exon"})
-CDS_FEATURE_TYPES: frozenset[str] = frozenset({"cds", "five_prime_utr", "three_prime_utr"})
+_EXON_FEATURE_TYPES = frozenset({"exon", "pseudogenic_exon"})
+_CDS_FEATURE_TYPES = frozenset({"cds"})
 
-_COMPLEMENT_TABLE = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
+_COMPLEMENT_TABLE = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+ContigLengthSource = Literal["bam_header", "fasta_index", "explicit", "unknown"]
+UNRESOLVED_ASSEMBLIES = frozenset({"", "unspecified", "unknown"})
 
 
 class Strand(StrEnum):
@@ -39,79 +58,150 @@ class Strand(StrEnum):
 
 
 class CoordinateSystem(StrEnum):
-    """Explicit coordinate convention identifiers for provenance and interchange."""
+    """Explicit genomic coordinate convention."""
 
     ONE_BASED_CLOSED = "1-based-closed"
     ZERO_BASED_HALF_OPEN = "0-based-half-open"
 
 
+def resolve_identifier(
+    requested: str,
+    available: Iterable[str],
+    *,
+    allow_case_alias: bool = False,
+    kind: str = "identifier",
+) -> str:
+    """Resolve ``requested`` against ``available`` using exact identity first.
+
+    When ``allow_case_alias=True``, a unique case-insensitive match is accepted;
+    any case-ambiguous collision (for example both ``Chr1`` and ``chr1`` present)
+    always raises ``ValueError``.
+    """
+    available_list = list(dict.fromkeys(available))
+    available_set = set(available_list)
+    if requested in available_set:
+        return requested
+
+    lowered = requested.lower()
+    ci_matches = sorted(item for item in available_list if item.lower() == lowered)
+    if len(ci_matches) > 1:
+        raise ValueError(
+            f"Ambiguous {kind} '{requested}': matches distinct identifiers {ci_matches}."
+        )
+    if allow_case_alias and len(ci_matches) == 1:
+        return ci_matches[0]
+    raise KeyError(f"{kind.capitalize()} '{requested}' not found.")
+
+
 class ReferenceIdentity(BaseModel):
-    """Validated reference-genome identity and contig-length metadata."""
+    """Validated reference assembly and authoritative sequence-contig identity.
+
+    Separates true reference sequence lengths (from BAM headers or FASTA
+    indexes) and sequence hashes from annotation coordinate extents and
+    annotation file hashes.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    assembly: str = Field(default="unspecified", min_length=1)
+    assembly: str = Field(default="unknown", min_length=1)
+    coordinate_system: CoordinateSystem = CoordinateSystem.ONE_BASED_CLOSED
     contigs: dict[str, int] = Field(default_factory=dict)
-    source_path: str | None = None
-    sha256: str | None = None
+    contig_length_source: ContigLengthSource = "unknown"
+    sequence_source_path: str | None = None
+    sequence_sha256: str | None = None
+
+    @field_validator("assembly")
+    @classmethod
+    def _validate_assembly(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Reference assembly name must be non-empty.")
+        return stripped
+
+    @field_validator("contigs")
+    @classmethod
+    def _validate_contigs(cls, value: dict[str, int]) -> dict[str, int]:
+        cleaned: dict[str, int] = {}
+        for name, length in value.items():
+            if not name.strip():
+                raise ValueError("Contig name must be non-empty.")
+            if isinstance(length, bool) or length < 1:
+                raise ValueError(f"Contig '{name}' length must be a positive integer, got {length}")
+            cleaned[name] = int(length)
+        return cleaned
+
+    @field_validator("sequence_sha256")
+    @classmethod
+    def _validate_sequence_sha256(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip().lower()
+        if len(stripped) != 64 or any(ch not in "0123456789abcdef" for ch in stripped):
+            raise ValueError("sequence_sha256 must be a 64-character lowercase hex digest.")
+        return stripped
+
+    @property
+    def is_assembly_resolved(self) -> bool:
+        """Return whether the reference assembly name is explicitly resolved."""
+        return self.assembly.lower() not in UNRESOLVED_ASSEMBLIES
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, order=True)
 class Exon:
-    """One 1-based closed exon or coding segment interval."""
+    """One 1-based closed exonic or CDS interval."""
 
     start: int
     end: int
-    chrom: str
-    strand: Strand
-    feature_type: str = "exon"
-    attrs: dict[str, str] = field(default_factory=dict, hash=False)
+    chrom: str = field(compare=False)
+    strand: Strand = field(compare=False)
+    feature_type: str = field(default="exon", compare=False)
+    attrs: dict[str, str] = field(default_factory=dict, compare=False)
 
     def __post_init__(self) -> None:
         if self.start < 1 or self.end < self.start:
             raise ValueError(
-                f"Invalid 1-based closed interval [{self.start}, {self.end}] on '{self.chrom}'."
+                f"Invalid 1-based closed exon interval [{self.start}, {self.end}] on {self.chrom}"
             )
 
     @property
     def minpos(self) -> int:
-        """Return 1-based inclusive start coordinate."""
+        """1-based inclusive start coordinate."""
         return self.start
 
     @property
     def maxpos(self) -> int:
-        """Return 1-based inclusive end coordinate."""
+        """1-based inclusive end coordinate."""
         return self.end
 
     def __len__(self) -> int:
         return self.end - self.start + 1
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, order=True)
 class Intron:
-    """One 1-based closed intron interval derived between consecutive exons."""
+    """One 1-based closed intronic interval derived between consecutive exons."""
 
     start: int
     end: int
-    chrom: str
-    strand: Strand
-    gene_id: str
-    transcript_ids: tuple[str, ...] = ()
+    chrom: str = field(compare=False)
+    strand: Strand = field(compare=False)
+    donor_exon_end: int = field(compare=False)
+    acceptor_exon_start: int = field(compare=False)
 
     def __post_init__(self) -> None:
         if self.start < 1 or self.end < self.start:
             raise ValueError(
-                f"Invalid 1-based closed intron [{self.start}, {self.end}] on '{self.chrom}'."
+                f"Invalid 1-based closed intron interval [{self.start}, {self.end}] on {self.chrom}"
             )
 
     @property
     def zero_based_start(self) -> int:
-        """Return 0-based inclusive start coordinate (BED / GenomeSpy)."""
+        """0-based inclusive start coordinate (BED / GenomeSpy)."""
         return self.start - 1
 
     @property
     def zero_based_end(self) -> int:
-        """Return 0-based exclusive end coordinate (BED / GenomeSpy)."""
+        """0-based exclusive end coordinate (BED / GenomeSpy)."""
         return self.end
 
     def __len__(self) -> int:
@@ -120,7 +210,7 @@ class Intron:
 
 @dataclass(frozen=True)
 class Transcript:
-    """One annotated transcript isoform with coordinate-sorted exons and optional CDS."""
+    """Typed transcript/isoform containing sorted exons and optional CDS blocks."""
 
     transcript_id: str
     gene_id: str
@@ -128,30 +218,30 @@ class Transcript:
     strand: Strand
     exons: tuple[Exon, ...]
     cds: tuple[Exon, ...] = ()
-    attrs: dict[str, str] = field(default_factory=dict, hash=False)
+    attrs: dict[str, str] = field(default_factory=dict)
 
     @property
     def start(self) -> int:
-        """Return minimum 1-based coordinate across transcript features."""
-        features = self.exons or self.cds
-        return min(feat.start for feat in features)
+        """1-based inclusive transcript start across exons/CDS."""
+        blocks = self.exons or self.cds
+        return min(block.start for block in blocks)
 
     @property
     def end(self) -> int:
-        """Return maximum 1-based coordinate across transcript features."""
-        features = self.exons or self.cds
-        return max(feat.end for feat in features)
+        """1-based inclusive transcript end across exons/CDS."""
+        blocks = self.exons or self.cds
+        return max(block.end for block in blocks)
 
     def sorted_exons(self, *, use_cds: bool = False) -> tuple[Exon, ...]:
-        """Return exons (or CDS segments) sorted in ascending genomic order."""
-        source = self.cds if use_cds else self.exons
-        return tuple(sorted(source, key=lambda item: (item.start, item.end)))
+        """Return exons (or CDS fallback) sorted by ascending genomic coordinates."""
+        blocks = self.cds if (use_cds or not self.exons) else self.exons
+        return tuple(sorted(blocks, key=lambda item: (item.start, item.end)))
 
     def derive_introns(self, *, use_cds: bool = False) -> tuple[Intron, ...]:
-        """Derive non-empty 1-based closed introns between adjacent exons."""
+        """Derive consecutive 1-based closed introns strictly between sorted exons."""
         ordered = self.sorted_exons(use_cds=use_cds)
         introns: list[Intron] = []
-        for left, right in zip(ordered[:-1], ordered[1:], strict=True):
+        for left, right in zip(ordered, ordered[1:], strict=False):
             intron_start = left.end + 1
             intron_end = right.start - 1
             if intron_start <= intron_end:
@@ -161,8 +251,8 @@ class Transcript:
                         end=intron_end,
                         chrom=self.chrom,
                         strand=self.strand,
-                        gene_id=self.gene_id,
-                        transcript_ids=(self.transcript_id,),
+                        donor_exon_end=left.end,
+                        acceptor_exon_start=right.start,
                     )
                 )
         return tuple(introns)
@@ -170,7 +260,7 @@ class Transcript:
 
 @dataclass(frozen=True)
 class Gene:
-    """One annotated gene record with normalized identifier and transcript dictionary."""
+    """Typed gene record with exact genomic bounds and all child transcripts."""
 
     gene_id: str
     name: str
@@ -178,65 +268,85 @@ class Gene:
     strand: Strand
     start: int
     end: int
-    transcripts: dict[str, Transcript] = field(default_factory=dict)
+    transcripts: dict[str, Transcript]
     note: str | None = None
-    attrs: dict[str, str] = field(default_factory=dict, hash=False)
+    attrs: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.start < 1 or self.end < self.start:
-            raise ValueError(
-                f"Invalid gene interval [{self.start}, {self.end}] for '{self.gene_id}'."
-            )
+            raise ValueError(f"Invalid gene interval [{self.start}, {self.end}] for {self.gene_id}")
 
     @property
     def id(self) -> str:
-        """Return canonical uppercase gene identifier."""
+        """Exact gene identifier."""
         return self.gene_id
 
     @property
     def chromosome(self) -> str:
-        """Return lowercase normalized chromosome name."""
+        """Exact chromosome identifier."""
         return self.chrom
 
     @property
     def minpos(self) -> int:
-        """Return 1-based inclusive start coordinate."""
+        """1-based inclusive gene start coordinate."""
         return self.start
 
     @property
     def maxpos(self) -> int:
-        """Return 1-based inclusive end coordinate."""
+        """1-based inclusive gene end coordinate."""
         return self.end
 
     def sorted_exons(self) -> tuple[Exon, ...]:
-        """Return unique sorted exon intervals across all transcripts."""
-        seen: dict[tuple[int, int], Exon] = {}
+        """Return unique exons across all transcripts sorted by genomic position."""
+        seen: set[tuple[int, int]] = set()
+        unique: list[Exon] = []
         for transcript in self.transcripts.values():
-            for exon in transcript.exons:
-                seen.setdefault((exon.start, exon.end), exon)
-        return tuple(seen[key] for key in sorted(seen))
+            for exon in transcript.sorted_exons():
+                key = (exon.start, exon.end)
+                if key not in seen:
+                    seen.add(key)
+                    unique.append(exon)
+        return tuple(sorted(unique, key=lambda item: (item.start, item.end)))
 
 
 @dataclass(frozen=True)
 class AnnotationCatalog:
-    """Indexed collection of typed genes, transcripts, and contig bounds."""
+    """Indexed collection of typed genes, transcripts, and observed annotation extents.
+
+    ``observed_contig_extents`` records the maximum 1-based annotated coordinate
+    seen on each contig in the GFF3/GTF file and is explicitly distinct from true
+    reference sequence lengths.
+    """
 
     genes_by_chrom: dict[str, tuple[Gene, ...]]
-    contig_lengths: dict[str, int]
-    canonical_chrom_names: dict[str, str]
+    observed_contig_extents: dict[str, int]
     source_path: Path | None = None
     source_sha256: str | None = None
-    reference_assembly: str = "unspecified"
+    reference_assembly: str = "unknown"
     coordinate_system: CoordinateSystem = CoordinateSystem.ONE_BASED_CLOSED
 
     @property
     def chromosomes(self) -> tuple[str, ...]:
-        """Return sorted lowercase chromosome keys present in the catalog."""
+        """Return sorted exact chromosome names present in the catalog."""
         return tuple(sorted(self.genes_by_chrom.keys()))
 
-    def genes_for_chrom(self, chrom: str) -> tuple[Gene, ...]:
-        """Return coordinate-sorted genes on ``chrom`` (case-insensitive)."""
-        return self.genes_by_chrom.get(chrom.lower(), ())
+    def genes_for_chrom(
+        self,
+        chrom: str,
+        *,
+        allow_case_alias: bool = False,
+    ) -> tuple[Gene, ...]:
+        """Return coordinate-sorted genes on ``chrom`` using exact identity by default."""
+        try:
+            resolved = resolve_identifier(
+                chrom,
+                self.genes_by_chrom.keys(),
+                allow_case_alias=allow_case_alias,
+                kind="contig",
+            )
+        except KeyError:
+            return ()
+        return self.genes_by_chrom[resolved]
 
     def all_genes(self) -> tuple[Gene, ...]:
         """Return all genes sorted deterministically by chromosome, start, end, and ID."""
@@ -245,23 +355,93 @@ class AnnotationCatalog:
             records.extend(self.genes_by_chrom[chrom])
         return tuple(records)
 
-    def gene_by_id(self, gene_id: str) -> Gene | None:
-        """Return one gene by case-insensitive identifier, or ``None`` if absent."""
-        target = gene_id.upper()
-        for genes in self.genes_by_chrom.values():
-            for gene in genes:
-                if gene.gene_id == target:
-                    return gene
-        return None
+    def gene_by_id(
+        self,
+        gene_id: str,
+        *,
+        allow_case_alias: bool = False,
+    ) -> Gene | None:
+        """Return one gene by exact identifier (or unique alias when opted in)."""
+        by_id = {gene.gene_id: gene for gene in self.all_genes()}
+        try:
+            resolved = resolve_identifier(
+                gene_id,
+                by_id.keys(),
+                allow_case_alias=allow_case_alias,
+                kind="gene_id",
+            )
+        except KeyError:
+            return None
+        return by_id[resolved]
 
-    def reference_identity(self) -> ReferenceIdentity:
-        """Return validated reference identity derived from catalog contigs."""
+    def reference_identity(
+        self,
+        *,
+        reference_contigs: Mapping[str, int] | None = None,
+        contig_length_source: ContigLengthSource = "unknown",
+        sequence_source_path: str | None = None,
+        sequence_sha256: str | None = None,
+    ) -> ReferenceIdentity:
+        """Build a ``ReferenceIdentity`` without fabricating lengths from annotation extents."""
+        contigs = dict(sorted(reference_contigs.items())) if reference_contigs is not None else {}
         return ReferenceIdentity(
             assembly=self.reference_assembly,
-            contigs=dict(sorted(self.contig_lengths.items())),
-            source_path=str(self.source_path) if self.source_path is not None else None,
-            sha256=self.source_sha256,
+            contigs=contigs,
+            contig_length_source=contig_length_source,
+            sequence_source_path=sequence_source_path,
+            sequence_sha256=sequence_sha256,
         )
+
+
+def validate_contig_maps_compatible(
+    left: Mapping[str, int],
+    right: Mapping[str, int],
+    *,
+    left_label: str = "left",
+    right_label: str = "right",
+) -> None:
+    """Reject any contig length disagreement across two authoritative contig tables."""
+    shared = sorted(set(left) & set(right))
+    for contig in shared:
+        if int(left[contig]) != int(right[contig]):
+            raise ValueError(
+                f"Incompatible reference length for contig '{contig}': "
+                f"{left_label} reports {left[contig]}, {right_label} reports {right[contig]}."
+            )
+
+
+def validate_reference_compatibility(
+    *,
+    catalog: AnnotationCatalog,
+    reference_contigs: Mapping[str, int],
+    source_label: str = "reference",
+) -> None:
+    """Validate annotation contigs and gene bounds against authoritative reference lengths.
+
+    - Rejects ambiguous case-only contig collisions between annotation and reference.
+    - Rejects any annotated gene or exon whose 1-based coordinates exceed the
+      authoritative reference contig length before measurement begins.
+    """
+    ref_names = list(reference_contigs.keys())
+    ref_set = set(ref_names)
+    for chrom in catalog.chromosomes:
+        if chrom not in ref_set:
+            # Check for ambiguous case-only collision against reference headers
+            matches = sorted(name for name in ref_names if name.lower() == chrom.lower())
+            if len(matches) > 1:
+                raise ValueError(
+                    f"Ambiguous contig '{chrom}' in annotation matches multiple {source_label} "
+                    f"contigs: {matches}."
+                )
+            continue
+
+        contig_len = int(reference_contigs[chrom])
+        for gene in catalog.genes_for_chrom(chrom):
+            if gene.end > contig_len:
+                raise ValueError(
+                    f"Gene '{gene.gene_id}' coordinates [{gene.start}, {gene.end}] on contig "
+                    f"'{chrom}' exceed {source_label} contig length {contig_len}."
+                )
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -274,7 +454,7 @@ def compute_file_sha256(path: Path) -> str:
 
 
 def reverse_complement(sequence: str) -> str:
-    """Return DNA reverse complement preserving ASCII case."""
+    """Return the DNA reverse complement of ``sequence``."""
     return sequence.translate(_COMPLEMENT_TABLE)[::-1]
 
 
@@ -290,46 +470,54 @@ def _first_attr(feature: gffutils.Feature, keys: tuple[str, ...]) -> str | None:
     for key in keys:
         values = feature.attributes.get(key)
         if values:
-            return str(values[0])
+            first = str(values[0]).strip()
+            if first:
+                return first
     return None
 
 
+def _extract_parent_ids(feature: gffutils.Feature, *, context: str) -> tuple[str, ...] | None:
+    """Extract all ordered, deduplicated GFF3 Parent IDs; reject empty/blank tokens."""
+    if "Parent" not in feature.attributes:
+        return None
+    raw_values = feature.attributes.get("Parent")
+    if not raw_values:
+        raise ValueError(f"Empty Parent attribute on {context}.")
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for raw_item in raw_values:
+        for part in str(raw_item).split(","):
+            token = part.strip()
+            if not token:
+                raise ValueError(f"Malformed empty Parent entry on {context}.")
+            if token not in seen:
+                seen.add(token)
+                parsed.append(token)
+    if not parsed:
+        raise ValueError(f"Empty Parent attribute on {context}.")
+    return tuple(parsed)
+
+
 def _flatten_attrs(feature: gffutils.Feature) -> dict[str, str]:
-    return {str(key): str(values[0]) for key, values in feature.attributes.items() if values}
+    return {str(key): ",".join(str(v) for v in vals) for key, vals in feature.attributes.items()}
 
 
 def _open_gffutils_db(
-    source_path: Path,
-    cache_dir: Path | None,
-) -> tuple[gffutils.FeatureDB, Path | None]:
-    """Build a gffutils FeatureDB, returning an optional temp dir to clean up."""
-    temp_root: Path | None = None
-    if cache_dir is None:
-        temp_root = Path(tempfile.mkdtemp(prefix="idiffir_gffutils_"))
-        db_path = temp_root / "annotations.db"
-    else:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        stat_result = source_path.stat()
-        key = f"{source_path.resolve()}::{stat_result.st_mtime_ns}::{stat_result.st_size}"
-        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-        db_path = cache_dir / f"annotation_{digest}.db"
-
-    try:
-        db = gffutils.create_db(
-            str(source_path),
-            dbfn=str(db_path),
-            force=True,
-            keep_order=True,
-            merge_strategy="create_unique",
-            sort_attribute_values=True,
-            disable_infer_genes=False,
-            disable_infer_transcripts=False,
-        )
-    except Exception as exc:
-        if temp_root is not None:
-            shutil.rmtree(temp_root, ignore_errors=True)
-        raise ValueError(f"Failed to parse annotation file '{source_path}': {exc}") from exc
-    return db, temp_root
+    annotation_path: Path,
+    *,
+    db_path: Path,
+    infer_genes: bool,
+) -> gffutils.FeatureDB:
+    return gffutils.create_db(
+        str(annotation_path),
+        dbfn=str(db_path),
+        force=True,
+        keep_order=True,
+        merge_strategy="create_unique",
+        sort_attribute_values=True,
+        disable_infer_genes=not infer_genes,
+        disable_infer_transcripts=True,
+    )
 
 
 @dataclass
@@ -346,13 +534,22 @@ class _RawGeneMeta:
 
 @dataclass
 class _ExtractedFeatures:
-    gene_meta: dict[str, _RawGeneMeta]
-    transcript_gene: dict[str, str]
-    transcript_meta: dict[str, tuple[str, Strand, dict[str, str]]]
-    exon_groups: dict[str, list[Exon]]
-    cds_groups: dict[str, list[Exon]]
-    chrom_max: dict[str, int]
-    canonical_chroms: dict[str, str]
+    gene_meta: dict[str, _RawGeneMeta] = field(default_factory=dict)
+    declared_gene_ids: set[str] = field(default_factory=set)
+    declared_transcript_ids: set[str] = field(default_factory=set)
+    transcript_parent_explicit: set[str] = field(default_factory=set)
+    segment_parent_explicit: set[str] = field(default_factory=set)
+    transcript_gene: dict[str, str] = field(default_factory=dict)
+    transcript_meta: dict[str, tuple[str, Strand, dict[str, str]]] = field(default_factory=dict)
+    exon_groups: dict[str, list[Exon]] = field(default_factory=lambda: defaultdict(list))
+    cds_groups: dict[str, list[Exon]] = field(default_factory=lambda: defaultdict(list))
+    exon_seen: dict[str, set[tuple[int, int, str, Strand, str]]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    cds_seen: dict[str, set[tuple[int, int, str, Strand, str]]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    chrom_max: dict[str, int] = field(default_factory=dict)
 
 
 def _validate_feature_bounds(feature: gffutils.Feature) -> tuple[int, int]:
@@ -360,78 +557,83 @@ def _validate_feature_bounds(feature: gffutils.Feature) -> tuple[int, int]:
     end = int(feature.end)
     if start < 1 or end < start:
         raise ValueError(
-            f"Malformed annotation coordinates [{start}, {end}] on '{feature.seqid}' "
-            f"for feature '{feature.featuretype}'."
+            f"Malformed annotation feature coordinates [{start}, {end}] on {feature.seqid}."
         )
     return start, end
 
 
-def _collect_features_from_db(db: gffutils.FeatureDB) -> _ExtractedFeatures:
-    gene_meta: dict[str, _RawGeneMeta] = {}
-    transcript_gene: dict[str, str] = {}
-    transcript_meta: dict[str, tuple[str, Strand, dict[str, str]]] = {}
-    exon_groups: dict[str, list[Exon]] = defaultdict(list)
-    cds_groups: dict[str, list[Exon]] = defaultdict(list)
-    chrom_max: dict[str, int] = {}
-    canonical_chroms: dict[str, str] = {}
+def _check_chrom_strand_match(
+    *,
+    entity_kind: str,
+    entity_id: str,
+    expected_chrom: str,
+    expected_strand: Strand,
+    observed_chrom: str,
+    observed_strand: Strand,
+) -> Strand:
+    if expected_chrom != observed_chrom:
+        raise ValueError(
+            f"Conflicting chromosome for {entity_kind} '{entity_id}': "
+            f"'{expected_chrom}' vs '{observed_chrom}'."
+        )
+    if (
+        expected_strand != Strand.UNKNOWN
+        and observed_strand != Strand.UNKNOWN
+        and expected_strand != observed_strand
+    ):
+        raise ValueError(
+            f"Conflicting strand for {entity_kind} '{entity_id}': "
+            f"'{expected_strand.value}' vs '{observed_strand.value}'."
+        )
+    return expected_strand if expected_strand != Strand.UNKNOWN else observed_strand
 
-    for feature in db.all_features(order_by=("seqid", "start", "end")):
+
+def _collect_features_from_db(db: gffutils.FeatureDB) -> _ExtractedFeatures:
+    extracted = _ExtractedFeatures()
+    for feature in db.all_features():
+        raw_chrom = str(feature.seqid).strip()
+        if not raw_chrom:
+            raise ValueError("Annotation feature has an empty chromosome/seqid field.")
         start, end = _validate_feature_bounds(feature)
-        raw_chrom = str(feature.seqid)
-        chrom = raw_chrom.lower()
-        canonical_chroms.setdefault(chrom, raw_chrom)
-        chrom_max[chrom] = max(chrom_max.get(chrom, 0), end)
+        extracted.chrom_max[raw_chrom] = max(extracted.chrom_max.get(raw_chrom, 0), end)
         strand = _parse_strand(feature.strand)
         ftype = str(feature.featuretype).lower()
         attrs = _flatten_attrs(feature)
 
-        if ftype in GENE_FEATURE_TYPES:
-            _record_gene_feature(feature, gene_meta, chrom, strand, start, end, attrs)
-        elif ftype in TRANSCRIPT_FEATURE_TYPES:
-            _record_transcript_feature(
-                feature, transcript_gene, transcript_meta, chrom, strand, attrs
-            )
-        elif ftype in EXON_FEATURE_TYPES:
+        if ftype in _GENE_FEATURE_TYPES:
+            _record_gene_feature(feature, extracted, raw_chrom, strand, start, end, attrs)
+        elif ftype in _TRANSCRIPT_FEATURE_TYPES:
+            _record_transcript_feature(feature, extracted, raw_chrom, strand, attrs)
+        elif ftype in _EXON_FEATURE_TYPES:
             _record_segment_feature(
                 feature,
-                exon_groups,
-                transcript_gene,
-                transcript_meta,
-                chrom,
-                strand,
-                start,
-                end,
-                ftype,
-                attrs,
+                extracted,
+                is_cds=False,
+                chrom=raw_chrom,
+                strand=strand,
+                start=start,
+                end=end,
+                ftype=ftype,
+                attrs=attrs,
             )
-        elif ftype in CDS_FEATURE_TYPES:
+        elif ftype in _CDS_FEATURE_TYPES:
             _record_segment_feature(
                 feature,
-                cds_groups,
-                transcript_gene,
-                transcript_meta,
-                chrom,
-                strand,
-                start,
-                end,
-                ftype,
-                attrs,
+                extracted,
+                is_cds=True,
+                chrom=raw_chrom,
+                strand=strand,
+                start=start,
+                end=end,
+                ftype=ftype,
+                attrs=attrs,
             )
-
-    return _ExtractedFeatures(
-        gene_meta=gene_meta,
-        transcript_gene=transcript_gene,
-        transcript_meta=transcript_meta,
-        exon_groups=exon_groups,
-        cds_groups=cds_groups,
-        chrom_max=chrom_max,
-        canonical_chroms=canonical_chroms,
-    )
+    return extracted
 
 
 def _record_gene_feature(
     feature: gffutils.Feature,
-    gene_meta: dict[str, _RawGeneMeta],
+    extracted: _ExtractedFeatures,
     chrom: str,
     strand: Strand,
     start: int,
@@ -441,12 +643,13 @@ def _record_gene_feature(
     raw_id = _first_attr(feature, ("gene_id", "ID", "Name", "gene", "gene_name")) or str(feature.id)
     if not raw_id:
         return
-    gene_id = raw_id.upper()
+    gene_id = raw_id
+    extracted.declared_gene_ids.add(gene_id)
     name = _first_attr(feature, ("Name", "gene_name", "gene_id")) or raw_id
     note = _first_attr(feature, ("Note", "gene_biotype"))
-    existing = gene_meta.get(gene_id)
+    existing = extracted.gene_meta.get(gene_id)
     if existing is None:
-        gene_meta[gene_id] = _RawGeneMeta(
+        extracted.gene_meta[gene_id] = _RawGeneMeta(
             gene_id=gene_id,
             chrom=chrom,
             strand=strand,
@@ -457,14 +660,22 @@ def _record_gene_feature(
             attrs=attrs,
         )
     else:
+        resolved_strand = _check_chrom_strand_match(
+            entity_kind="gene",
+            entity_id=gene_id,
+            expected_chrom=existing.chrom,
+            expected_strand=existing.strand,
+            observed_chrom=chrom,
+            observed_strand=strand,
+        )
+        existing.strand = resolved_strand
         existing.start = min(existing.start, start)
         existing.end = max(existing.end, end)
 
 
 def _record_transcript_feature(
     feature: gffutils.Feature,
-    transcript_gene: dict[str, str],
-    transcript_meta: dict[str, tuple[str, Strand, dict[str, str]]],
+    extracted: _ExtractedFeatures,
     chrom: str,
     strand: Strand,
     attrs: dict[str, str],
@@ -472,21 +683,105 @@ def _record_transcript_feature(
     transcript_id = _first_attr(feature, ("transcript_id", "ID", "Name")) or str(feature.id)
     if not transcript_id:
         return
-    transcript_meta[transcript_id] = (chrom, strand, attrs)
-    parents = feature.attributes.get("Parent")
-    if parents:
-        transcript_gene[transcript_id] = str(parents[0])
+    extracted.declared_transcript_ids.add(transcript_id)
+    prev_meta = extracted.transcript_meta.get(transcript_id)
+    if prev_meta is not None:
+        merged_strand = _check_chrom_strand_match(
+            entity_kind="transcript",
+            entity_id=transcript_id,
+            expected_chrom=prev_meta[0],
+            expected_strand=prev_meta[1],
+            observed_chrom=chrom,
+            observed_strand=strand,
+        )
+        extracted.transcript_meta[transcript_id] = (chrom, merged_strand, {**prev_meta[2], **attrs})
+    else:
+        extracted.transcript_meta[transcript_id] = (chrom, strand, attrs)
+
+    parents = _extract_parent_ids(feature, context=f"transcript '{transcript_id}' on {chrom}")
+    if parents is not None:
+        if len(parents) > 1:
+            raise ValueError(
+                f"Transcript '{transcript_id}' lists multiple distinct gene parents: "
+                f"{list(parents)}."
+            )
+        parent_gene = parents[0]
+        prev_gene = extracted.transcript_gene.get(transcript_id)
+        if prev_gene is not None and prev_gene != parent_gene:
+            raise ValueError(
+                f"Conflicting gene assignment for transcript '{transcript_id}': "
+                f"'{prev_gene}' vs '{parent_gene}'."
+            )
+        extracted.transcript_gene[transcript_id] = parent_gene
+        extracted.transcript_parent_explicit.add(transcript_id)
         return
+
     gene_ref = _first_attr(feature, ("gene_id", "gene", "gene_name", "Name"))
     if gene_ref:
-        transcript_gene.setdefault(transcript_id, gene_ref)
+        prev_gene = extracted.transcript_gene.get(transcript_id)
+        if prev_gene is not None and prev_gene != gene_ref:
+            raise ValueError(
+                f"Conflicting gene assignment for transcript '{transcript_id}': "
+                f"'{prev_gene}' vs '{gene_ref}'."
+            )
+        extracted.transcript_gene[transcript_id] = gene_ref
+
+
+def _attach_segment_to_parent(
+    *,
+    parent_id: str,
+    extracted: _ExtractedFeatures,
+    is_cds: bool,
+    chrom: str,
+    strand: Strand,
+    start: int,
+    end: int,
+    ftype: str,
+    attrs: dict[str, str],
+    gene_ref: str | None,
+    explicit_parent: bool,
+) -> None:
+    prev_meta = extracted.transcript_meta.get(parent_id)
+    if prev_meta is not None:
+        merged_strand = _check_chrom_strand_match(
+            entity_kind="transcript",
+            entity_id=parent_id,
+            expected_chrom=prev_meta[0],
+            expected_strand=prev_meta[1],
+            observed_chrom=chrom,
+            observed_strand=strand,
+        )
+        extracted.transcript_meta[parent_id] = (prev_meta[0], merged_strand, prev_meta[2])
+    else:
+        extracted.transcript_meta[parent_id] = (chrom, strand, {})
+
+    seen_map = extracted.cds_seen if is_cds else extracted.exon_seen
+    groups = extracted.cds_groups if is_cds else extracted.exon_groups
+    seg_key = (start, end, chrom, strand, ftype)
+    if seg_key not in seen_map[parent_id]:
+        seen_map[parent_id].add(seg_key)
+        groups[parent_id].append(
+            Exon(start=start, end=end, chrom=chrom, strand=strand, feature_type=ftype, attrs=attrs)
+        )
+
+    if explicit_parent:
+        extracted.segment_parent_explicit.add(parent_id)
+
+    if gene_ref:
+        prev_gene = extracted.transcript_gene.get(parent_id)
+        if prev_gene is not None and prev_gene != gene_ref:
+            raise ValueError(
+                f"Conflicting gene assignment for transcript '{parent_id}': "
+                f"'{prev_gene}' vs '{gene_ref}'."
+            )
+        extracted.transcript_gene[parent_id] = gene_ref
 
 
 def _record_segment_feature(
     feature: gffutils.Feature,
-    groups: dict[str, list[Exon]],
-    transcript_gene: dict[str, str],
-    transcript_meta: dict[str, tuple[str, Strand, dict[str, str]]],
+    extracted: _ExtractedFeatures,
+    *,
+    is_cds: bool,
     chrom: str,
     strand: Strand,
     start: int,
@@ -494,19 +789,58 @@ def _record_segment_feature(
     ftype: str,
     attrs: dict[str, str],
 ) -> None:
-    transcript_id = _first_attr(feature, ("transcript_id", "Parent", "ID"))
+    context = f"{ftype} {chrom}:{start}-{end}"
+    gene_ref = _first_attr(feature, ("gene_id", "gene", "gene_name"))
+    parents = _extract_parent_ids(feature, context=context)
+    if parents is not None:
+        for parent_id in parents:
+            _attach_segment_to_parent(
+                parent_id=parent_id,
+                extracted=extracted,
+                is_cds=is_cds,
+                chrom=chrom,
+                strand=strand,
+                start=start,
+                end=end,
+                ftype=ftype,
+                attrs=attrs,
+                gene_ref=gene_ref,
+                explicit_parent=True,
+            )
+        return
+
+    transcript_id = _first_attr(feature, ("transcript_id", "ID"))
     if not transcript_id:
         return
-    groups[transcript_id].append(
-        Exon(start=start, end=end, chrom=chrom, strand=strand, feature_type=ftype, attrs=attrs)
+    _attach_segment_to_parent(
+        parent_id=transcript_id,
+        extracted=extracted,
+        is_cds=is_cds,
+        chrom=chrom,
+        strand=strand,
+        start=start,
+        end=end,
+        ftype=ftype,
+        attrs=attrs,
+        gene_ref=gene_ref,
+        explicit_parent=False,
     )
-    transcript_meta.setdefault(transcript_id, (chrom, strand, {}))
-    gene_ref = _first_attr(feature, ("gene_id", "gene", "gene_name"))
-    parents = feature.attributes.get("Parent")
-    if gene_ref:
-        transcript_gene.setdefault(transcript_id, gene_ref)
-    elif parents and transcript_id not in transcript_gene:
-        transcript_gene[transcript_id] = str(parents[0])
+
+
+def _validate_explicit_parents(extracted: _ExtractedFeatures) -> None:
+    if extracted.declared_gene_ids:
+        for transcript_id in sorted(extracted.transcript_parent_explicit):
+            parent_gene = extracted.transcript_gene.get(transcript_id)
+            if parent_gene is not None and parent_gene not in extracted.declared_gene_ids:
+                raise ValueError(
+                    f"Transcript '{transcript_id}' references unknown Parent gene '{parent_gene}'."
+                )
+
+    valid_segment_parents = extracted.declared_transcript_ids | extracted.declared_gene_ids
+    if valid_segment_parents:
+        for parent_id in sorted(extracted.segment_parent_explicit):
+            if parent_id not in valid_segment_parents:
+                raise ValueError(f"Exon/CDS feature references unknown Parent '{parent_id}'.")
 
 
 def _resolve_transcript(
@@ -535,24 +869,25 @@ def _resolve_transcript(
     t_attrs = meta[2] if meta is not None else {}
 
     raw_gene_id = extracted.transcript_gene.get(transcript_id)
+    if raw_gene_id is None and transcript_id in extracted.declared_gene_ids:
+        raw_gene_id = transcript_id
     if raw_gene_id is None:
         raw_gene_id = first_seg.attrs.get("gene_id") or first_seg.attrs.get("gene")
     if raw_gene_id is None:
         raw_gene_id = f"gene_{transcript_id}"
-    gene_id = raw_gene_id.upper()
 
     t_start = min(seg.start for seg in (*exons, *cds))
     t_end = max(seg.end for seg in (*exons, *cds))
     transcript = Transcript(
         transcript_id=transcript_id,
-        gene_id=gene_id,
+        gene_id=raw_gene_id,
         chrom=chrom,
         strand=strand,
         exons=exons,
         cds=cds,
         attrs=t_attrs,
     )
-    return gene_id, transcript, (chrom, strand, t_start, t_end)
+    return raw_gene_id, transcript, (chrom, strand, t_start, t_end)
 
 
 def _assemble_catalog(
@@ -562,6 +897,8 @@ def _assemble_catalog(
     source_sha256: str,
     reference_assembly: str,
 ) -> AnnotationCatalog:
+    _validate_explicit_parents(extracted)
+
     gene_transcripts: dict[str, dict[str, Transcript]] = defaultdict(dict)
     gene_bounds: dict[str, tuple[str, Strand, int, int]] = {}
 
@@ -580,14 +917,17 @@ def _assemble_catalog(
             gene_bounds[gene_id] = (chrom, strand, t_start, t_end)
             continue
         prev_chrom, prev_strand, prev_start, prev_end = existing_bounds
-        if prev_chrom != chrom:
-            raise ValueError(
-                f"Ambiguous chromosome assignment for gene '{gene_id}': "
-                f"'{prev_chrom}' vs '{chrom}'."
-            )
+        merged_strand = _check_chrom_strand_match(
+            entity_kind="gene",
+            entity_id=gene_id,
+            expected_chrom=prev_chrom,
+            expected_strand=prev_strand,
+            observed_chrom=chrom,
+            observed_strand=strand,
+        )
         gene_bounds[gene_id] = (
             prev_chrom,
-            prev_strand if prev_strand != Strand.UNKNOWN else strand,
+            merged_strand,
             min(prev_start, t_start),
             max(prev_end, t_end),
         )
@@ -597,12 +937,19 @@ def _assemble_catalog(
         chrom, strand, min_start, max_end = gene_bounds[gene_id]
         raw_meta = extracted.gene_meta.get(gene_id)
         if raw_meta is not None:
+            resolved_strand = _check_chrom_strand_match(
+                entity_kind="gene",
+                entity_id=gene_id,
+                expected_chrom=raw_meta.chrom,
+                expected_strand=raw_meta.strand,
+                observed_chrom=chrom,
+                observed_strand=strand,
+            )
             start = min(raw_meta.start, min_start)
             end = max(raw_meta.end, max_end)
             name = raw_meta.name
             note = raw_meta.note
             attrs = raw_meta.attrs
-            resolved_strand = raw_meta.strand if raw_meta.strand != Strand.UNKNOWN else strand
         else:
             start = min_start
             end = max_end
@@ -632,8 +979,7 @@ def _assemble_catalog(
 
     return AnnotationCatalog(
         genes_by_chrom=genes_by_chrom,
-        contig_lengths=dict(sorted(extracted.chrom_max.items())),
-        canonical_chrom_names=dict(sorted(extracted.canonical_chroms.items())),
+        observed_contig_extents=dict(sorted(extracted.chrom_max.items())),
         source_path=source_path,
         source_sha256=source_sha256,
         reference_assembly=reference_assembly,
@@ -648,110 +994,135 @@ def _iter_transcript_introns(gene: Gene) -> Iterator[tuple[str, int, Intron]]:
 
 
 def write_intron_cache(catalog: AnnotationCatalog, outdir: Path) -> Path:
-    """Write a deterministic 0-based half-open BED intron cache from ``catalog``."""
+    """Write deterministic 0-based half-open BED intron cache under ``outdir/.idiffir_cache``."""
     cache_dir = outdir / ".idiffir_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / "idiffir_introns.bed"
-
-    with cache_path.open("w", encoding="utf-8") as handle:
-        for gene in catalog.all_genes():
-            for transcript_id, intron_index, intron in _iter_transcript_introns(gene):
-                handle.write(
-                    f"{gene.chrom}\t{intron.zero_based_start}\t{intron.zero_based_end}\t"
-                    f"{gene.gene_id}\t{transcript_id}\t{intron_index}\t{gene.strand.value}\n"
-                )
+    lines: list[str] = []
+    for gene in catalog.all_genes():
+        for transcript_id, index, intron in _iter_transcript_introns(gene):
+            lines.append(
+                f"{gene.chrom}\t{intron.zero_based_start}\t{intron.zero_based_end}\t"
+                f"{gene.gene_id}\t{transcript_id}\t{gene.strand.value}\tintron_{index}\n"
+            )
+    cache_path.write_text("".join(lines), encoding="utf-8")
     return cache_path
 
 
 def load_annotations(
-    path: Path | str,
+    annotation_path: Path | str,
     *,
-    cache_dir: Path | None = None,
-    outdir: Path | None = None,
-    reference_assembly: str = "unspecified",
+    outdir: Path | str | None = None,
+    reference_assembly: str = "unknown",
 ) -> AnnotationCatalog:
-    """Load GFF3/GTF annotations through ``gffutils`` into a typed :class:`AnnotationCatalog`."""
-    model_path = Path(path)
-    if not model_path.is_file():
-        raise FileNotFoundError(f"Annotation file not found: {model_path}")
-    if model_path.stat().st_size == 0:
-        raise ValueError(f"Annotation file is empty: {model_path}")
+    """Load GFF3 or GTF annotations via ``gffutils`` into a typed ``AnnotationCatalog``.
 
-    source_sha256 = compute_file_sha256(model_path)
-    db, temp_root = _open_gffutils_db(model_path, cache_dir)
-    try:
-        extracted = _collect_features_from_db(db)
-    finally:
-        db.conn.close()
-        if temp_root is not None:
-            shutil.rmtree(temp_root, ignore_errors=True)
+    Always closes the temporary SQLite database cleanly before removing its
+    backing directory so no ``ResourceWarning`` or stale files remain.
+    """
+    resolved = Path(annotation_path)
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Annotation file not found: {resolved}")
+
+    source_sha = compute_file_sha256(resolved)
+    is_gtf = ".gtf" in resolved.name.lower()
+    with tempfile.TemporaryDirectory(prefix="idiffir_gffutils_") as tmp_dir:
+        db_path = Path(tmp_dir) / "annotations.sqlite"
+        try:
+            db = _open_gffutils_db(resolved, db_path=db_path, infer_genes=is_gtf)
+        except gffutils.exceptions.EmptyInputError as exc:
+            raise ValueError(
+                f"No valid genes or exons found in annotation file: {resolved}"
+            ) from exc
+        try:
+            extracted = _collect_features_from_db(db)
+        finally:
+            db.conn.close()
 
     catalog = _assemble_catalog(
         extracted,
-        source_path=model_path,
-        source_sha256=source_sha256,
+        source_path=resolved,
+        source_sha256=source_sha,
         reference_assembly=reference_assembly,
     )
+    if not catalog.all_genes():
+        raise ValueError(f"No valid genes or exons found in annotation file: {resolved}")
     if outdir is not None:
         write_intron_cache(catalog, Path(outdir))
     return catalog
 
 
 class ReferenceSequenceStore:
-    """Indexed FASTA reader backed by ``pysam.FastaFile`` with explicit coordinate APIs."""
+    """Indexed FASTA reader backed by ``pysam.FastaFile`` with exact contig identity."""
 
-    def __init__(self, fasta_path: Path | str, *, assembly: str = "unspecified") -> None:
-        self.fasta_path = Path(fasta_path)
-        self.assembly = assembly
-        if not self.fasta_path.is_file():
-            raise FileNotFoundError(f"Reference FASTA file not found: {self.fasta_path}")
-        self._handle: pysam.FastaFile | None = None
-        self._chrom_map: dict[str, str] = {}
+    def __init__(self, fasta_path: Path | str, *, assembly: str = "unknown") -> None:
+        self._path = Path(fasta_path)
+        if not self._path.is_file():
+            raise FileNotFoundError(f"Reference FASTA file not found: {self._path}")
+        self._assembly = assembly
+        self._fasta = pysam.FastaFile(str(self._path))
+        self._contigs: dict[str, int] = {}
+        for ref, length in zip(self._fasta.references, self._fasta.lengths, strict=True):
+            ref_name = str(ref)
+            if ref_name in self._contigs:
+                self._fasta.close()
+                raise ValueError(
+                    f"Duplicate contig name '{ref_name}' in FASTA index for '{self._path}'."
+                )
+            self._contigs[ref_name] = int(length)
 
     def __enter__(self) -> ReferenceSequenceStore:
-        self._handle = pysam.FastaFile(str(self.fasta_path))
-        self._chrom_map = {}
-        for ref in self._handle.references:
-            self._chrom_map[ref] = ref
-            self._chrom_map[ref.lower()] = ref
         return self
 
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
     def close(self) -> None:
-        """Close the underlying ``pysam.FastaFile`` handle if open."""
-        if self._handle is not None:
-            self._handle.close()
-            self._handle = None
-
-    def _require_open(self) -> pysam.FastaFile:
-        if self._handle is None:
-            raise RuntimeError("ReferenceSequenceStore must be used as a context manager.")
-        return self._handle
-
-    def _resolve_chrom(self, chrom: str) -> str:
-        resolved = self._chrom_map.get(chrom) or self._chrom_map.get(chrom.lower())
-        if resolved is None:
-            raise KeyError(f"Contig '{chrom}' not found in FASTA '{self.fasta_path}'.")
-        return resolved
+        """Close the underlying ``pysam.FastaFile`` handle."""
+        if not self._fasta.closed:
+            self._fasta.close()
 
     def contigs(self) -> dict[str, int]:
-        """Return mapping of canonical contig name to reference length."""
-        handle = self._require_open()
-        return {
-            str(ref): int(length)
-            for ref, length in zip(handle.references, handle.lengths, strict=True)
-        }
+        """Return mapping of exact contig names to sequence lengths."""
+        return dict(self._contigs)
 
-    def reference_identity(self) -> ReferenceIdentity:
-        """Return validated reference identity including FASTA SHA-256."""
-        return ReferenceIdentity(
-            assembly=self.assembly,
-            contigs=self.contigs(),
-            source_path=str(self.fasta_path),
-            sha256=compute_file_sha256(self.fasta_path),
+    def fetch(
+        self,
+        chrom: str,
+        start: int,
+        end: int,
+        *,
+        strand: Strand | str = Strand.PLUS,
+        coordinate_system: CoordinateSystem = CoordinateSystem.ONE_BASED_CLOSED,
+        allow_case_alias: bool = False,
+    ) -> str:
+        """Fetch reference sequence for ``chrom`` with explicit coordinate & strand semantics."""
+        resolved = resolve_identifier(
+            chrom,
+            self._contigs.keys(),
+            allow_case_alias=allow_case_alias,
+            kind="contig",
         )
+        contig_len = self._contigs[resolved]
+        if coordinate_system is CoordinateSystem.ONE_BASED_CLOSED:
+            if start < 1 or end < start or end > contig_len:
+                raise ValueError(
+                    f"Invalid 1-based closed interval [{start}, {end}] for contig "
+                    f"'{resolved}' (length {contig_len})."
+                )
+            raw_seq = str(self._fasta.fetch(resolved, start - 1, end))
+        else:
+            if start < 0 or end <= start or end > contig_len:
+                raise ValueError(
+                    f"Invalid 0-based half-open interval [{start}, {end}) for contig "
+                    f"'{resolved}' (length {contig_len})."
+                )
+            raw_seq = str(self._fasta.fetch(resolved, start, end))
+
+        strand_enum = strand if isinstance(strand, Strand) else _parse_strand(strand)
+        if strand_enum is Strand.MINUS:
+            return reverse_complement(raw_seq)
+        return raw_seq
 
     def fetch_one_based_closed(
         self,
@@ -760,11 +1131,17 @@ class ReferenceSequenceStore:
         end: int,
         *,
         strand: Strand | str = Strand.PLUS,
+        allow_case_alias: bool = False,
     ) -> str:
-        """Fetch an inclusive 1-based genomic interval ``[start, end]``."""
-        if start < 1 or end < start:
-            raise ValueError(f"Invalid 1-based closed interval [{start}, {end}].")
-        return self.fetch_zero_based_half_open(chrom, start - 1, end, strand=strand)
+        """Fetch sequence on a 1-based closed interval ``[start, end]``."""
+        return self.fetch(
+            chrom,
+            start,
+            end,
+            strand=strand,
+            coordinate_system=CoordinateSystem.ONE_BASED_CLOSED,
+            allow_case_alias=allow_case_alias,
+        )
 
     def fetch_zero_based_half_open(
         self,
@@ -773,17 +1150,24 @@ class ReferenceSequenceStore:
         end: int,
         *,
         strand: Strand | str = Strand.PLUS,
+        allow_case_alias: bool = False,
     ) -> str:
-        """Fetch a 0-based half-open genomic interval ``[start, end)``."""
-        handle = self._require_open()
-        resolved = self._resolve_chrom(chrom)
-        contig_len = int(handle.get_reference_length(resolved))
-        if start < 0 or end <= start or end > contig_len:
-            raise ValueError(
-                f"Interval [{start}, {end}) out of bounds for contig '{resolved}' "
-                f"(length {contig_len})."
-            )
-        seq = str(handle.fetch(resolved, start, end))
-        if strand == Strand.MINUS or strand == "-":
-            return reverse_complement(seq)
-        return seq
+        """Fetch sequence on a 0-based half-open interval ``[start, end)``."""
+        return self.fetch(
+            chrom,
+            start,
+            end,
+            strand=strand,
+            coordinate_system=CoordinateSystem.ZERO_BASED_HALF_OPEN,
+            allow_case_alias=allow_case_alias,
+        )
+
+    def reference_identity(self) -> ReferenceIdentity:
+        """Return validated ``ReferenceIdentity`` from the indexed FASTA contigs and SHA-256."""
+        return ReferenceIdentity(
+            assembly=self._assembly,
+            contigs=dict(sorted(self._contigs.items())),
+            contig_length_source="fasta_index",
+            sequence_source_path=str(self._path),
+            sequence_sha256=compute_file_sha256(self._path),
+        )

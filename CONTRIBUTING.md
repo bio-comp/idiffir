@@ -22,7 +22,8 @@ Follow `CODE_OF_CONDUCT.md` in all project interactions.
 ```bash
 uv lock --check
 uv sync --locked --group dev
-prek install --hook-type pre-commit --hook-type pre-push
+prek validate-config .pre-commit-config.yaml
+git config core.hooksPath .githooks
 ```
 
 ## Required Verification

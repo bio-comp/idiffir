@@ -99,10 +99,10 @@ def test_idiffir_gff3_end_to_end_outputs_directional_ir_metrics(tmp_path: Path) 
 
     rows = _read_introns_table(introns_path)
     assert rows
-    assert {row["geneID"] for row in rows} == {"GENE1", "GENE2"}
+    assert {row["geneID"] for row in rows} == {"gene1", "gene2"}
     _assert_bounded_probability_fields(rows)
 
-    gene1_rows = [row for row in rows if row["geneID"] == "GENE1"]
+    gene1_rows = [row for row in rows if row["geneID"] == "gene1"]
     assert gene1_rows
     row = gene1_rows[0]
     assert float(row["logFoldChange"]) > 0
@@ -142,7 +142,7 @@ def test_idiffir_gtf_end_to_end_runs_and_writes_introns_table(tmp_path: Path) ->
 
     rows = _read_introns_table(introns_path)
     assert rows
-    assert {row["geneID"] for row in rows} == {"GENE_GTF1", "GENE_GTF2"}
+    assert {row["geneID"] for row in rows} == {"gene_gtf1", "gene_gtf2"}
     _assert_bounded_probability_fields(rows)
 
 
@@ -225,7 +225,7 @@ def test_retained_utility_clis_run_end_to_end(tmp_path: Path) -> None:
         check=False,
     )
     assert cp_gexp.returncode == 0, cp_gexp.stderr
-    assert "GENE1" in gene_exp_out.read_text(encoding="utf-8")
+    assert "gene1" in gene_exp_out.read_text(encoding="utf-8")
 
     intron_exp_out = tmp_path / "intron_exp.tsv"
     cp_iexp = subprocess.run(
@@ -244,7 +244,7 @@ def test_retained_utility_clis_run_end_to_end(tmp_path: Path) -> None:
         check=False,
     )
     assert cp_iexp.returncode == 0, cp_iexp.stderr
-    assert "GENE1" in intron_exp_out.read_text(encoding="utf-8")
+    assert "gene1" in intron_exp_out.read_text(encoding="utf-8")
 
 
 @pytest.mark.integration

@@ -17,7 +17,11 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from iDiffIR.annotation import AnnotationCatalog, load_annotations
+from iDiffIR.annotation import (
+    AnnotationCatalog,
+    load_annotations,
+    validate_reference_compatibility,
+)
 from iDiffIR.BamfileIO import BamPreflightSummary, validate_bam_inputs
 from iDiffIR.config import EventType, IDiffIRRunConfig, MultipleTestMethod
 from iDiffIR.genomespy import write_locus_genomespy_spec
@@ -31,6 +35,7 @@ from iDiffIR.observability import (
 from iDiffIR.results import (
     fullTexTable,
     fullTexTableSE,
+    resolve_safe_output_path,
     summary,
     summarySE,
     write_result_artifacts,
@@ -221,15 +226,29 @@ def _export_specs_if_requested(
 ) -> None:
     spec_dir = outdir / "genomespy"
     spec_dir.mkdir(parents=True, exist_ok=True)
-    for gene in gene_records:
-        if gene.IRGTested or (isinstance(gene, ExonModel) and gene.SEGTested):
-            write_locus_genomespy_spec(
-                manifest_path,
-                gene_id=gene.gid,
-                output_path=spec_dir / f"{gene.gid}.genomespy.json",
-                expected_assembly=assembly,
-                verify_hashes=False,
-            )
+    tested_genes = [
+        gene
+        for gene in gene_records
+        if gene.IRGTested or (isinstance(gene, ExonModel) and gene.SEGTested)
+    ]
+    lower_counts: dict[str, int] = {}
+    for gene in tested_genes:
+        key = gene.gid.lower()
+        lower_counts[key] = lower_counts.get(key, 0) + 1
+    for gene in tested_genes:
+        out_path = resolve_safe_output_path(
+            spec_dir,
+            gene.gid,
+            suffix=".genomespy.json",
+            disambiguate=lower_counts[gene.gid.lower()] > 1,
+        )
+        write_locus_genomespy_spec(
+            manifest_path,
+            gene_id=gene.gid,
+            output_path=out_path,
+            expected_assembly=assembly,
+            verify_hashes=True,
+        )
 
 
 def _run_analysis(
@@ -290,9 +309,19 @@ def _run_analysis(
     return manifest_path
 
 
+def _bootstrap_observability_safely() -> None:
+    try:
+        configure_observability()
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(
+            f"[observability] Bootstrap failed ({type(exc).__name__}); "
+            "continuing with observability disabled.\n"
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Execute the standalone iDiffIR differential-splicing pipeline."""
-    configure_observability()
+    _bootstrap_observability_safely()
     try:
         config = parse_config(argv)
         nspace = config.to_namespace()
@@ -314,6 +343,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 outdir=config.outdir,
                 reference_assembly=config.reference_assembly,
             )
+            try:
+                validate_reference_compatibility(
+                    catalog=catalog,
+                    reference_contigs=preflight.contig_lengths,
+                    source_label="BAM",
+                )
+            except ValueError as exc:
+                sys.exit(f"Incompatible reference/annotation coordinates: {exc}")
             writeStatus("Making reduced models", config.verbose)
             gene_records = makeModels(
                 catalog,

@@ -15,7 +15,13 @@ from pathlib import Path
 import networkx as nx
 import pysam
 
-from iDiffIR.annotation import Gene, Strand, load_annotations
+from iDiffIR.annotation import (
+    AnnotationCatalog,
+    Gene,
+    Strand,
+    load_annotations,
+    validate_reference_compatibility,
+)
 
 
 class CigarOperation(IntEnum):
@@ -371,6 +377,7 @@ def build_splice_graph(
 def _apply_alignment_support(
     *,
     alignment_path: Path,
+    catalog: AnnotationCatalog | None = None,
     intron_by_key: dict[IntronKey, IntronSupport],
     intron_to_edges: dict[IntronKey, list[tuple[NodeKey, NodeKey]]],
     graph: nx.DiGraph,
@@ -389,10 +396,22 @@ def _apply_alignment_support(
         str(alignment_path),
         _alignment_mode(alignment_path),
     ) as alignment_stream:
+        if catalog is not None and alignment_stream.references:
+            aln_contigs = {
+                str(ref): int(length)
+                for ref, length in zip(
+                    alignment_stream.references, alignment_stream.lengths, strict=True
+                )
+            }
+            validate_reference_compatibility(
+                catalog=catalog,
+                reference_contigs=aln_contigs,
+                source_label=str(alignment_path),
+            )
         for read in alignment_stream.fetch(until_eof=True):
             if read.is_unmapped or read.reference_id < 0:
                 continue
-            chrom = alignment_stream.get_reference_name(read.reference_id).lower()
+            chrom = str(alignment_stream.get_reference_name(read.reference_id))
             introns = introns_by_chrom.get(chrom)
             if not introns:
                 continue

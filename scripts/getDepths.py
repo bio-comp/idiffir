@@ -45,13 +45,26 @@ def build_parser() -> ArgumentParser:
     return parser
 
 
+def _safe_chrom_stem(chromosome: str, *, disambiguate: bool) -> str:
+    import hashlib
+    import re
+
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", chromosome).strip(".") or "contig"
+    if disambiguate or safe != chromosome or safe in {".", ".."}:
+        digest = hashlib.sha256(chromosome.encode("utf-8")).hexdigest()[:8]
+        return f"{safe}_{digest}"
+    return safe
+
+
 def _write_chromosome_outputs(
     outdir: Path,
     chromosome: str,
     depths: DepthArray,
     junctions: JunctionCounts,
+    *,
+    disambiguate: bool = False,
 ) -> None:
-    chrom_key = chromosome.lower()
+    chrom_key = _safe_chrom_stem(chromosome, disambiguate=disambiguate)
     cnt_path = outdir / f"{chrom_key}.cnt.gz"
     jct_path = outdir / f"{chrom_key}.jct.gz"
     with gzip.open(cnt_path, "wt", encoding="utf-8") as cnt_out:
@@ -72,6 +85,9 @@ def extract_bam_depths(bam_path: Path, outdir: Path, *, verbose: bool = False) -
     with pysam.AlignmentFile(str(bam_path), "rb") as bamfile:
         if not bamfile.has_index():
             raise ValueError(f"BAM file '{bam_path}' must be indexed.")
+        lower_counts: defaultdict[str, int] = defaultdict(int)
+        for ref in bamfile.references:
+            lower_counts[str(ref).lower()] += 1
         for chrom, length in zip(bamfile.references, bamfile.lengths, strict=True):
             depths: DepthArray = numpy.zeros(int(length), dtype=int)
             junctions: defaultdict[tuple[int, int], int] = defaultdict(int)
@@ -83,7 +99,13 @@ def extract_bam_depths(bam_path: Path, outdir: Path, *, verbose: bool = False) -
                 read_count += 1
             if read_count == 0:
                 continue
-            _write_chromosome_outputs(outdir, str(chrom), depths, dict(junctions))
+            _write_chromosome_outputs(
+                outdir,
+                str(chrom),
+                depths,
+                dict(junctions),
+                disambiguate=lower_counts[str(chrom).lower()] > 1,
+            )
             written.append(str(chrom))
             if verbose:
                 nonzero = int(numpy.sum(depths > 0))

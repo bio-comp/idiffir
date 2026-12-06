@@ -8,6 +8,12 @@
 - **Zero SpliceGrapher dependency (IDIR-D-008):** The vendored `iDiffIR/SpliceGrapher/` tree has been completely removed. Annotation loading (`iDiffIR.annotation`), SAM/BAM/CRAM alignment I/O (`iDiffIR.BamfileIO`), NetworkX splice graphs (`iDiffIR.splice_core`), reduced models (`iDiffIR.IntronModel`), and historical statistical testing (`iDiffIR.Stat`) are native standalone modules backed by `gffutils`, `pysam`, `networkx`, `numpy`, `scipy`, `scikit-learn`/`skops`, `pydantic`, and `polars`.
 - **GenomeSpy-only visualization seam:** Legacy Matplotlib/SpliceGrapher plotting (`iDiffIR/Plot.py`, `scripts/idiffir_plotter.py`) has been retired. `idiffir.py` writes versioned scientific result artifacts (`artifacts/manifest.json` + Polars Parquet tables covering tested, untested, and unassessable events, exons, per-sample RLE coverage, and splice junctions) and exports GenomeSpy 1.3.0 JSON locus specs via `--genomespy-spec` or `idiffir-genomespy`. Shared GenomeSpy browser/workbench rendering qualification is owned by Evidiome (`bio-comp/evidiome#56`); iDiffIR computation executes with no browser, Matplotlib, or Evidiome dependency.
 
+## Scientific Boundaries & Known Limitations
+
+- **Historical q-value estimator (`iDiffIR.multi_test.qvalues`):** The historical `QV` multiple-testing estimator is preserved strictly for parity with legacy iDiffIR outputs and **remains scientifically unqualified**: finite positive p-values can yield an estimated null fraction $\hat{\pi}_0 = 0$ and all-zero q-values. Do not treat `QV` outputs as calibrated FDR estimates without separate scientific adjudication and an approved estimator decision. Explicit estimator identity (`historical_v0.4`) and this limitation are recorded in every `artifacts/manifest.json`.
+- **Removed SpliceGrapher predicted-graph CLI options (`-g/--graph-dirs`, `-G/--graph-dirs-only`):** These options were SpliceGrapher-specific input interfaces tied to legacy serialized SpliceGrapher prediction directories and were deliberately removed under IDIR-D-008. Their removal retires only the obsolete SpliceGrapher format; the native `iDiffIR.splice_core` graph representation (`IntronSupport.source`) keeps an explicit seam for future annotation-independent splice discovery once designed and approved separately.
+- **Exact reference and sample identity:** Contig, gene, and transcript identifiers are preserved verbatim without silent case normalization. Authoritative reference contig lengths come strictly from BAM headers or indexed FASTA files (never fabricated from annotation extents), and immutable sample/condition identities (`factor1_repN`, `factor2_repN`) are separated from user display labels (`-l`).
+
 ## Installation and Development with `uv`
 
 ```bash
@@ -23,29 +29,31 @@ uv run --no-sync ruff check --no-fix .
 uv run --no-sync ruff format --check .
 uv run --no-sync mypy iDiffIR scripts tests
 uv run --no-sync pytest -m "not performance" --cov --cov-report=term
+uv run --no-sync pytest -m performance --no-cov
 uv build --wheel --no-build-isolation
 ```
 
-### Local Git Hooks (`prek`)
+### Local Git Hooks (`.githooks` + `prek`)
 
 ```bash
-prek validate-config
-prek install --hook-type pre-commit --hook-type pre-push
+prek validate-config .pre-commit-config.yaml
+git config core.hooksPath .githooks
 ```
 
-- `pre-commit` runs fast staged Ruff lint and format checks.
-- `pre-push` runs `scripts/check_before_push.py`, qualifying each exact outgoing commit SHA in a clean detached worktree (including locked wheel build and outside-tree install smoke).
+- `.githooks/pre-commit` delegates staged Python files to `prek` (Ruff lint and format checks).
+- `.githooks/pre-push` passes Git's **complete native multi-ref stdin stream** directly to `scripts/check_before_push.py --from-stdin`, qualifying **every** non-delete outgoing commit SHA in a clean detached temporary worktree (including locked wheel build and outside-tree deterministic scientific execution).
+- `scripts/check_before_push.py` fails closed if outgoing ref identity is missing or truncated (such as under `prek 0.5.10`, which drops refs 2..N on multi-ref pushes) and never silently substitutes `HEAD`.
 
 ### CLI Interfaces & Retired Legacy Scripts
 
 **Retained / Modernized CLIs:**
-- `idiffir.py` — Differential IR / SE analysis, legacy text summaries (`lists/`), versioned Parquet/manifest artifacts (`artifacts/`), and optional `--genomespy-spec` export.
+- `idiffir.py` — Differential IR / SE analysis, legacy text summaries (`lists/`), versioned Parquet/manifest artifacts (`artifacts/`), and optional `--genomespy-spec` export (requires explicit `--assembly` when exporting GenomeSpy specs).
 - `idiffir-genomespy` (`scripts/export_genomespy_spec.py`) — Export a GenomeSpy 1.3.0 JSON locus spec from a validated `artifacts/manifest.json`.
 - `get_gene_expression.py` — Per-gene and retained-intron expression summaries.
 - `get_intron_expression.py` — Per-intron expression summaries.
 - `getDepths.py` — Chromosomal depth (`.cnt.gz`) and splice-junction (`.jct.gz`) extraction via `pysam`.
 - `convertSam.py` — SAM-to-sorted-indexed-BAM conversion via `pysam.samtools`.
-- `train_splice_site_svm.py` — Train a `skops`-serialized char-kmer splice-site SVM with validated metadata.
+- `train_splice_site_svm.py` — Train a `skops`-serialized char-kmer splice-site SVM with validated metadata and semantic load-time verification.
 
 **Retired Legacy CLIs (archived in Git history `4cf6b109`):**
 - `idiffir_plotter.py` — Replaced by `artifacts/` + `idiffir-genomespy` (GenomeSpy).
@@ -55,7 +63,7 @@ prek install --hook-type pre-commit --hook-type pre-push
 
 ### Structured Diagnostics (Non-Exporting Logfire)
 
-`iDiffIR.observability.configure_observability()` configures Logfire for local non-exporting structured diagnostics by default (`send_to_logfire=False`) and explicitly blocks both Logfire hosted export and OpenTelemetry OTLP environment exporters (`OTEL_EXPORTER_OTLP_*`, `OTEL_*_EXPORTER`). Layered environment settings use the `IDIFFIR_` prefix.
+`iDiffIR.observability.configure_observability()` configures Logfire for local non-exporting structured diagnostics by default (`send_to_logfire=False`) and explicitly blocks both Logfire hosted export and OpenTelemetry OTLP environment exporters (`OTEL_EXPORTER_OTLP_*`, `OTEL_*_EXPORTER`). Observability bootstrap and span failures are isolated from valid scientific execution. Layered environment settings use the `IDIFFIR_` prefix.
 
 ## Packaging, Licensing & Attribution
 

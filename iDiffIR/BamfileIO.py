@@ -19,7 +19,11 @@ import numpy
 import numpy.typing as npt
 import pysam
 
-from iDiffIR.annotation import compute_file_sha256
+from iDiffIR.annotation import (
+    compute_file_sha256,
+    resolve_identifier,
+    validate_contig_maps_compatible,
+)
 from iDiffIR.observability import emit_event, emit_exception
 
 
@@ -156,10 +160,10 @@ class BamPreflightSummary:
     contig_lengths: dict[str, int]
 
 
-def _normalize_reference_name(name: str | bytes) -> str:
+def _decode_reference_name(name: str | bytes) -> str:
     if isinstance(name, bytes):
-        return name.decode("utf-8").lower()
-    return str(name).lower()
+        return name.decode("utf-8")
+    return str(name)
 
 
 def open_alignment_file(
@@ -240,31 +244,42 @@ def getDepthsFromBam(
     chrom: str | bytes,
     start: int,
     end: int,
+    *,
+    allow_case_alias: bool = False,
 ) -> DepthsAndJunctions:
-    """Return 1-based inclusive region depth vector and relative junction counts."""
+    """Return 1-based inclusive region depth vector and relative junction counts.
+
+    Uses exact reference contig identity by default; if ``allow_case_alias=True``,
+    requires a unique one-to-one case match and always rejects ambiguous contigs.
+    """
+    if start < 1:
+        raise ValueError("start must be >= 1 (1-based inclusive coordinates)")
     if start > end:
         raise ValueError("start must be <= end")
 
+    chrom_display = _decode_reference_name(chrom)
     with pysam.AlignmentFile(str(bamfile), "rb") as bam_stream:
-        chrom_map: dict[str, str] = {}
-        for ref in bam_stream.references:
-            normalized = _normalize_reference_name(ref)
-            chrom_map[normalized] = ref
-            chrom_map[str(ref)] = ref
-
-        normalized_chrom = _normalize_reference_name(chrom)
-        if normalized_chrom not in chrom_map:
-            chrom_display = (
-                chrom.decode("utf-8", errors="replace") if isinstance(chrom, bytes) else chrom
+        try:
+            resolved_chrom = resolve_identifier(
+                chrom_display,
+                bam_stream.references,
+                allow_case_alias=allow_case_alias,
+                kind="contig",
             )
+        except KeyError:
             sys.stderr.write(f"Chromosome {chrom_display} not found in bamfile\n")
             return numpy.empty(0, dtype=int), {}
 
+        contig_len = int(bam_stream.get_reference_length(resolved_chrom))
+        if end > contig_len:
+            raise ValueError(
+                f"Requested region [{start}, {end}] on contig '{resolved_chrom}' "
+                f"exceeds BAM contig length {contig_len}."
+            )
+
         depths: DepthArray = numpy.zeros(end - start + 1, dtype=int)
         junctions: defaultdict[tuple[int, int], int] = defaultdict(int)
-        fetch_start = max(0, start - 1)
-        fetch_end = end
-        for read in bam_stream.fetch(chrom_map[normalized_chrom], fetch_start, fetch_end):
+        for read in bam_stream.fetch(resolved_chrom, start - 1, end):
             processRead(read, depths, junctions, start - 1, end)
     return depths, dict(junctions)
 
@@ -392,6 +407,30 @@ def _aggregate_junctions(
     return junctions_by_chrom
 
 
+def _resolve_chrom_filter(
+    chromosomes: Iterable[str] | None,
+    references: Sequence[str],
+    *,
+    allow_case_alias: bool,
+) -> set[str] | None:
+    if chromosomes is None:
+        return None
+    resolved_set: set[str] = set()
+    for req in chromosomes:
+        try:
+            resolved_set.add(
+                resolve_identifier(
+                    req,
+                    references,
+                    allow_case_alias=allow_case_alias,
+                    kind="contig",
+                )
+            )
+        except KeyError:
+            continue
+    return resolved_set
+
+
 def collect_alignment_evidence(
     path: Path | str,
     *,
@@ -400,22 +439,29 @@ def collect_alignment_evidence(
     min_anchor: int = 0,
     min_junction_count: int = 1,
     max_pos: int | None = None,
+    allow_case_alias: bool = False,
 ) -> tuple[dict[str, list[int]], dict[str, list[SpliceJunctionRecord]]]:
     """Collect per-chromosome 1-based depth arrays and aggregated splice junctions.
 
-    Supports SAM, BAM, and CRAM inputs through ``pysam.AlignmentFile``.
+    Supports SAM, BAM, and CRAM inputs through ``pysam.AlignmentFile`` while
+    preserving exact reference contig identities.
     Index ``depths[chrom][pos]`` corresponds to 1-based genomic position ``pos``.
     """
-    chrom_filter = {c.lower() for c in chromosomes} if chromosomes is not None else None
     depths: dict[str, list[int]] = {}
     limits: dict[str, int] = {}
     jct_agg: dict[tuple[str, str, int, int], list[int]] = {}
 
     with open_alignment_file(path, reference_fasta=reference_fasta) as stream:
+        chrom_filter = _resolve_chrom_filter(
+            chromosomes,
+            stream.references,
+            allow_case_alias=allow_case_alias,
+        )
+
         for read in stream.fetch(until_eof=True):
             if read.is_unmapped or read.reference_id < 0 or not read.cigartuples:
                 continue
-            chrom = stream.get_reference_name(read.reference_id).lower()
+            chrom = str(stream.get_reference_name(read.reference_id))
             if chrom_filter is not None and chrom not in chrom_filter:
                 continue
 
@@ -472,10 +518,12 @@ def _inspect_single_bam(path: Path) -> SampleBamPreflight:
             )
             emit_exception("idiffir_invalid_bam_input", err, bam_path=str(path))
             raise err
-        contigs = {
-            str(ref).lower(): int(length)
-            for ref, length in zip(bamfile.references, bamfile.lengths, strict=True)
-        }
+        contigs: dict[str, int] = {}
+        for ref, length in zip(bamfile.references, bamfile.lengths, strict=True):
+            ref_name = str(ref)
+            if ref_name in contigs:
+                raise ValueError(f"Duplicate contig '{ref_name}' in BAM header for '{path}'.")
+            contigs[ref_name] = int(length)
     return SampleBamPreflight(
         path=path,
         sha256=compute_file_sha256(path),
@@ -500,14 +548,18 @@ def validate_bam_inputs(
     if not valid_chroms:
         raise ValueError("No common reference chromosomes found across factor BAM files.")
 
-    contig_lengths: dict[str, int] = {}
-    for chrom in sorted(valid_chroms):
-        observed_lengths = {sample.contigs[chrom] for sample in (*f1_samples, *f2_samples)}
-        if len(observed_lengths) > 1:
-            raise ValueError(
-                f"Contig '{chrom}' length mismatch across BAM headers: {sorted(observed_lengths)}."
+    all_samples = (*f1_samples, *f2_samples)
+    for idx, left in enumerate(all_samples):
+        for right in all_samples[idx + 1 :]:
+            validate_contig_maps_compatible(
+                left.contigs,
+                right.contigs,
+                left_label=str(left.path),
+                right_label=str(right.path),
             )
-        contig_lengths[chrom] = next(iter(observed_lengths))
+    contig_lengths: dict[str, int] = {
+        chrom: f1_samples[0].contigs[chrom] for chrom in sorted(valid_chroms)
+    }
 
     all_mapped = [sample.mapped_reads for sample in (*f1_samples, *f2_samples)]
     max_mapped = float(max(all_mapped))

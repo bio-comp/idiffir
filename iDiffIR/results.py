@@ -10,8 +10,11 @@ scientific measurement or inference.
 
 from __future__ import annotations
 
+import hashlib
 import platform
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -19,7 +22,7 @@ from typing import Literal
 
 import numpy
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 import iDiffIR
 from iDiffIR.annotation import (
@@ -34,6 +37,11 @@ from iDiffIR.IntronModel import ExonModel, IntronModel
 
 ARTIFACT_SCHEMA_VERSION: Literal["1.0.0"] = "1.0.0"
 ESTIMATOR_VERSION: str = "historical_v0.4"
+ESTIMATOR_LIMITATIONS: tuple[str, ...] = (
+    "Historical q-value estimator (iDiffIR.multi_test.qvalues) is preserved for parity only "
+    "and remains scientifically unqualified: finite positive p-values can yield pi0=0 and "
+    "all-zero q-values. Separate scientific adjudication is required before qualified inference.",
+)
 
 _UNASSESSABLE_REASONS: frozenset[str] = frozenset(
     {
@@ -46,6 +54,9 @@ _UNASSESSABLE_REASONS: frozenset[str] = frozenset(
         "not_run",
     }
 )
+_VALID_STRANDS: frozenset[str] = frozenset({"+", "-", "."})
+_SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]")
+ConditionId = Literal["factor1", "factor2"]
 
 
 class EventStatus(StrEnum):
@@ -54,6 +65,86 @@ class EventStatus(StrEnum):
     TESTED = "tested"
     UNTESTED = "untested"
     UNASSESSABLE = "unassessable"
+
+
+def _validate_hex_sha256(value: str, *, field_name: str) -> str:
+    stripped = value.strip().lower()
+    if len(stripped) != 64 or any(ch not in "0123456789abcdef" for ch in stripped):
+        raise ValueError(f"{field_name} must be a 64-character lowercase hex SHA-256 digest.")
+    return stripped
+
+
+def safe_artifact_filename(
+    identifier: str,
+    *,
+    suffix: str,
+    disambiguate: bool = False,
+) -> str:
+    """Derive a collision-safe, traversal-proof filename from a scientific identifier."""
+    if not identifier or "\x00" in identifier:
+        raise ValueError("Artifact identifier must be a non-empty string without null bytes.")
+    if not suffix or "/" in suffix or "\\" in suffix or ".." in suffix:
+        raise ValueError(f"Invalid artifact suffix: {suffix!r}")
+    sanitized = _SAFE_STEM_RE.sub("_", identifier).strip(".")
+    if not sanitized or sanitized in {".", ".."}:
+        sanitized = "item"
+    if disambiguate or sanitized != identifier or ".." in identifier:
+        digest = hashlib.sha256(identifier.encode("utf-8")).hexdigest()[:10]
+        return f"{sanitized}__{digest}{suffix}"
+    return f"{sanitized}{suffix}"
+
+
+def resolve_safe_output_path(
+    base_dir: Path,
+    identifier: str,
+    *,
+    suffix: str,
+    disambiguate: bool = False,
+) -> Path:
+    """Resolve a contained output path inside ``base_dir`` from an arbitrary identifier."""
+    base_dir.mkdir(parents=True, exist_ok=True)
+    resolved_base = base_dir.resolve()
+    filename = safe_artifact_filename(identifier, suffix=suffix, disambiguate=disambiguate)
+    candidate = resolved_base / filename
+    if candidate.parent != resolved_base:
+        raise ValueError(f"Refusing to write artifact outside '{resolved_base}': {candidate}")
+    return candidate
+
+
+def resolve_contained_artifact_path(artifact_dir: Path, filename: str) -> Path:
+    """Resolve a Parquet table path strictly contained inside ``artifact_dir``.
+
+    Always rejects absolute paths, path separators, traversal segments, and
+    symlinks regardless of whether checksum verification is enabled.
+    """
+    if (
+        not filename
+        or "\x00" in filename
+        or "/" in filename
+        or "\\" in filename
+        or Path(filename).name != filename
+        or filename in {".", ".."}
+        or Path(filename).is_absolute()
+    ):
+        raise ValueError(
+            f"Artifact filename '{filename}' must be a plain relative filename without traversal."
+        )
+    resolved_dir = artifact_dir.resolve()
+    candidate = artifact_dir / filename
+    if candidate.is_symlink():
+        raise ValueError(f"Refusing symlink artifact path: '{candidate}'.")
+    if not candidate.exists():
+        raise FileNotFoundError(f"Referenced artifact table missing: '{candidate}'.")
+    if not candidate.is_file():
+        raise ValueError(f"Referenced artifact table is not a regular file: '{candidate}'.")
+    resolved_candidate = candidate.resolve()
+    if resolved_candidate.parent != resolved_dir or not resolved_candidate.is_relative_to(
+        resolved_dir
+    ):
+        raise ValueError(
+            f"Artifact path '{candidate}' resolves outside bundle directory '{resolved_dir}'."
+        )
+    return resolved_candidate
 
 
 class TableArtifactRef(BaseModel):
@@ -65,19 +156,47 @@ class TableArtifactRef(BaseModel):
     sha256: str = Field(min_length=64, max_length=64)
     row_count: int = Field(ge=0)
 
+    @field_validator("filename")
+    @classmethod
+    def _validate_filename(cls, value: str) -> str:
+        if (
+            "\x00" in value
+            or "/" in value
+            or "\\" in value
+            or value in {".", ".."}
+            or Path(value).name != value
+            or Path(value).is_absolute()
+            or not value.endswith(".parquet")
+        ):
+            raise ValueError(
+                f"Artifact table filename '{value}' must be a contained '*.parquet' filename."
+            )
+        return value
+
+    @field_validator("sha256")
+    @classmethod
+    def _validate_sha(cls, value: str) -> str:
+        return _validate_hex_sha256(value, field_name="sha256")
+
 
 class SampleProvenance(BaseModel):
-    """Validated metadata and checksum for one input alignment sample."""
+    """Validated metadata separating immutable sample/condition identity from display labels."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     sample_id: str = Field(min_length=1)
-    factor: str = Field(min_length=1)
+    condition_id: ConditionId
+    condition_label: str = Field(min_length=1)
     replicate_index: int = Field(ge=1)
     bam_path: str = Field(min_length=1)
     bam_sha256: str = Field(min_length=64, max_length=64)
     mapped_reads: int = Field(ge=1)
     library_norm_factor: float = Field(gt=0.0)
+
+    @field_validator("bam_sha256")
+    @classmethod
+    def _validate_bam_sha(cls, value: str) -> str:
+        return _validate_hex_sha256(value, field_name="bam_sha256")
 
 
 class PopulationSummary(BaseModel):
@@ -90,6 +209,20 @@ class PopulationSummary(BaseModel):
     untested: int = Field(ge=0)
     unassessable: int = Field(ge=0)
     significant: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _validate_counts(self) -> PopulationSummary:
+        if self.total_events != self.tested + self.untested + self.unassessable:
+            raise ValueError(
+                f"Population total_events ({self.total_events}) != "
+                f"tested ({self.tested}) + untested ({self.untested}) + "
+                f"unassessable ({self.unassessable})."
+            )
+        if self.significant > self.tested:
+            raise ValueError(
+                f"Population significant ({self.significant}) cannot exceed tested ({self.tested})."
+            )
+        return self
 
 
 class RunParametersSnapshot(BaseModel):
@@ -114,6 +247,7 @@ class ResultArtifactManifest(BaseModel):
 
     schema_version: Literal["1.0.0"] = ARTIFACT_SCHEMA_VERSION
     estimator_version: str = ESTIMATOR_VERSION
+    estimator_limitations: tuple[str, ...] = ESTIMATOR_LIMITATIONS
     idiffir_version: str
     python_version: str
     created_at_utc: str
@@ -122,6 +256,7 @@ class ResultArtifactManifest(BaseModel):
     reference: ReferenceIdentity
     annotation_path: str = Field(min_length=1)
     annotation_sha256: str = Field(min_length=64, max_length=64)
+    annotation_extents: dict[str, int] = Field(default_factory=dict)
     samples: tuple[SampleProvenance, ...]
     parameters: RunParametersSnapshot
     population: PopulationSummary
@@ -130,6 +265,38 @@ class ResultArtifactManifest(BaseModel):
     coverage_table: TableArtifactRef
     junctions_table: TableArtifactRef
 
+    @field_validator("annotation_sha256")
+    @classmethod
+    def _validate_annotation_sha(cls, value: str) -> str:
+        return _validate_hex_sha256(value, field_name="annotation_sha256")
+
+    @model_validator(mode="after")
+    def _validate_manifest_invariants(self) -> ResultArtifactManifest:
+        if not self.samples:
+            raise ValueError("Manifest must declare at least one sample.")
+        sample_ids = [s.sample_id for s in self.samples]
+        if len(sample_ids) != len(set(sample_ids)):
+            raise ValueError(f"Duplicate sample_id values in manifest: {sample_ids}.")
+        cond_reps = [(s.condition_id, s.replicate_index) for s in self.samples]
+        if len(cond_reps) != len(set(cond_reps)):
+            raise ValueError(f"Duplicate (condition_id, replicate_index) entries: {cond_reps}.")
+        if not self.reference.contigs:
+            raise ValueError(
+                "Manifest reference.contigs must declare authoritative contig lengths."
+            )
+        return self
+
+
+@dataclass(frozen=True)
+class LoadedResultBundle:
+    """Validated manifest plus loaded, integrity-checked Polars artifact tables."""
+
+    manifest: ResultArtifactManifest
+    events: pl.DataFrame
+    exons: pl.DataFrame
+    coverage: pl.DataFrame
+    junctions: pl.DataFrame
+
 
 IRSummaryBucket = dict[str, set[str]]
 IRSummaryPerA = dict[str, IRSummaryBucket]
@@ -137,12 +304,17 @@ IRSummaryTable = dict[int | str, IRSummaryPerA | IRSummaryBucket]
 SESummaryTable = dict[int | str, IRSummaryBucket]
 
 
-def _union_len(collections: Sequence[set[str]]) -> int:
-    return len(set.union(*collections)) if collections else 0
-
-
 def _empty_bucket() -> IRSummaryBucket:
-    return {"upirs": set(), "downirs": set(), "upgenes": set(), "downgenes": set()}
+    return {
+        "upgenes": set(),
+        "downgenes": set(),
+        "upirs": set(),
+        "downirs": set(),
+    }
+
+
+def _union_len(sets: Sequence[set[str]]) -> int:
+    return len(set.union(*sets)) if sets else 0
 
 
 def summary(
@@ -595,8 +767,7 @@ def _build_se_event_rows(
 
 def _run_length_encode_depths(
     gene: IntronModel,
-    sample_id: str,
-    factor: str,
+    sample: SampleProvenance,
     depths: Sequence[int],
 ) -> list[dict[str, object]]:
     if len(depths) == 0:
@@ -611,8 +782,9 @@ def _run_length_encode_depths(
                 {
                     "gene_id": gene.gid,
                     "chrom": gene.chrom,
-                    "sample_id": sample_id,
-                    "factor": factor,
+                    "sample_id": sample.sample_id,
+                    "condition_id": sample.condition_id,
+                    "condition_label": sample.condition_label,
                     "pos_start": gene.minpos + run_start,
                     "pos_end": gene.minpos + idx - 1,
                     "depth": run_val,
@@ -624,8 +796,9 @@ def _run_length_encode_depths(
         {
             "gene_id": gene.gid,
             "chrom": gene.chrom,
-            "sample_id": sample_id,
-            "factor": factor,
+            "sample_id": sample.sample_id,
+            "condition_id": sample.condition_id,
+            "condition_label": sample.condition_label,
             "pos_start": gene.minpos + run_start,
             "pos_end": gene.minpos + len(depths) - 1,
             "depth": run_val,
@@ -639,6 +812,7 @@ def _collect_coverage_and_junction_rows(
     config: IDiffIRRunConfig,
     valid_chroms: frozenset[str],
     samples: Sequence[SampleProvenance],
+    contig_lengths: dict[str, int],
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     cov_rows: list[dict[str, object]] = []
     jct_rows: list[dict[str, object]] = []
@@ -649,45 +823,46 @@ def _collect_coverage_and_junction_rows(
     for gene in gene_records:
         if gene.chrom not in valid_chroms:
             continue
+        contig_len = contig_lengths[gene.chrom]
         f1_depths, f2_depths, f1_juncs, f2_juncs = getDepthsFromBamfiles(
             gene, config.factor1bamfiles, config.factor2bamfiles
         )
         for rep_idx, sample in enumerate(f1_samples):
-            cov_rows.extend(
-                _run_length_encode_depths(
-                    gene, sample.sample_id, sample.factor, f1_depths[rep_idx].tolist()
-                )
-            )
+            cov_rows.extend(_run_length_encode_depths(gene, sample, f1_depths[rep_idx].tolist()))
             for (rel_s, rel_e), count in sorted(f1_juncs[rep_idx].items()):
-                jct_rows.append(
-                    {
-                        "gene_id": gene.gid,
-                        "chrom": gene.chrom,
-                        "sample_id": sample.sample_id,
-                        "factor": sample.factor,
-                        "junction_start": gene.minpos + rel_s,
-                        "junction_end": gene.minpos + rel_e - 1,
-                        "count": int(count),
-                    }
-                )
+                j_start = gene.minpos + rel_s
+                j_end = gene.minpos + rel_e - 1
+                if 1 <= j_start <= j_end <= contig_len and int(count) >= 1:
+                    jct_rows.append(
+                        {
+                            "gene_id": gene.gid,
+                            "chrom": gene.chrom,
+                            "sample_id": sample.sample_id,
+                            "condition_id": sample.condition_id,
+                            "condition_label": sample.condition_label,
+                            "junction_start": j_start,
+                            "junction_end": j_end,
+                            "count": int(count),
+                        }
+                    )
         for rep_idx, sample in enumerate(f2_samples):
-            cov_rows.extend(
-                _run_length_encode_depths(
-                    gene, sample.sample_id, sample.factor, f2_depths[rep_idx].tolist()
-                )
-            )
+            cov_rows.extend(_run_length_encode_depths(gene, sample, f2_depths[rep_idx].tolist()))
             for (rel_s, rel_e), count in sorted(f2_juncs[rep_idx].items()):
-                jct_rows.append(
-                    {
-                        "gene_id": gene.gid,
-                        "chrom": gene.chrom,
-                        "sample_id": sample.sample_id,
-                        "factor": sample.factor,
-                        "junction_start": gene.minpos + rel_s,
-                        "junction_end": gene.minpos + rel_e - 1,
-                        "count": int(count),
-                    }
-                )
+                j_start = gene.minpos + rel_s
+                j_end = gene.minpos + rel_e - 1
+                if 1 <= j_start <= j_end <= contig_len and int(count) >= 1:
+                    jct_rows.append(
+                        {
+                            "gene_id": gene.gid,
+                            "chrom": gene.chrom,
+                            "sample_id": sample.sample_id,
+                            "condition_id": sample.condition_id,
+                            "condition_label": sample.condition_label,
+                            "junction_start": j_start,
+                            "junction_end": j_end,
+                            "count": int(count),
+                        }
+                    )
     return cov_rows, jct_rows
 
 
@@ -758,7 +933,8 @@ _COVERAGE_SCHEMA: dict[str, pl.DataType] = {
     "gene_id": pl.String(),
     "chrom": pl.String(),
     "sample_id": pl.String(),
-    "factor": pl.String(),
+    "condition_id": pl.String(),
+    "condition_label": pl.String(),
     "pos_start": pl.Int64(),
     "pos_end": pl.Int64(),
     "depth": pl.Int64(),
@@ -768,7 +944,8 @@ _JUNCTIONS_SCHEMA: dict[str, pl.DataType] = {
     "gene_id": pl.String(),
     "chrom": pl.String(),
     "sample_id": pl.String(),
-    "factor": pl.String(),
+    "condition_id": pl.String(),
+    "condition_label": pl.String(),
     "junction_start": pl.Int64(),
     "junction_end": pl.Int64(),
     "count": pl.Int64(),
@@ -789,6 +966,44 @@ def _write_parquet_table(
     )
 
 
+def _build_sample_provenance(
+    config: IDiffIRRunConfig,
+    preflight: BamPreflightSummary,
+) -> list[SampleProvenance]:
+    samples: list[SampleProvenance] = []
+    for rep_idx, (sample, norm) in enumerate(
+        zip(preflight.factor1_samples, preflight.factor1_norm_factors, strict=True), start=1
+    ):
+        samples.append(
+            SampleProvenance(
+                sample_id=f"factor1_rep{rep_idx}",
+                condition_id="factor1",
+                condition_label=config.factorlabels[0],
+                replicate_index=rep_idx,
+                bam_path=str(sample.path.resolve()),
+                bam_sha256=sample.sha256,
+                mapped_reads=sample.mapped_reads,
+                library_norm_factor=norm,
+            )
+        )
+    for rep_idx, (sample, norm) in enumerate(
+        zip(preflight.factor2_samples, preflight.factor2_norm_factors, strict=True), start=1
+    ):
+        samples.append(
+            SampleProvenance(
+                sample_id=f"factor2_rep{rep_idx}",
+                condition_id="factor2",
+                condition_label=config.factorlabels[1],
+                replicate_index=rep_idx,
+                bam_path=str(sample.path.resolve()),
+                bam_sha256=sample.sha256,
+                mapped_reads=sample.mapped_reads,
+                library_norm_factor=norm,
+            )
+        )
+    return samples
+
+
 def write_result_artifacts(
     *,
     catalog: AnnotationCatalog,
@@ -800,36 +1015,7 @@ def write_result_artifacts(
     """Persist versioned Parquet tables and validated ``manifest.json``."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
     a_vals = list(range(config.krange[0], config.krange[1] + 1))
-
-    samples: list[SampleProvenance] = []
-    for rep_idx, (sample, norm) in enumerate(
-        zip(preflight.factor1_samples, preflight.factor1_norm_factors, strict=True), start=1
-    ):
-        samples.append(
-            SampleProvenance(
-                sample_id=f"{config.factorlabels[0]}_rep{rep_idx}",
-                factor=config.factorlabels[0],
-                replicate_index=rep_idx,
-                bam_path=str(sample.path),
-                bam_sha256=sample.sha256,
-                mapped_reads=sample.mapped_reads,
-                library_norm_factor=norm,
-            )
-        )
-    for rep_idx, (sample, norm) in enumerate(
-        zip(preflight.factor2_samples, preflight.factor2_norm_factors, strict=True), start=1
-    ):
-        samples.append(
-            SampleProvenance(
-                sample_id=f"{config.factorlabels[1]}_rep{rep_idx}",
-                factor=config.factorlabels[1],
-                replicate_index=rep_idx,
-                bam_path=str(sample.path),
-                bam_sha256=sample.sha256,
-                mapped_reads=sample.mapped_reads,
-                library_norm_factor=norm,
-            )
-        )
+    samples = _build_sample_provenance(config, preflight)
 
     if config.event == EventType.SE:
         se_records = [rec for rec in gene_records if isinstance(rec, ExonModel)]
@@ -839,7 +1025,7 @@ def write_result_artifacts(
 
     exon_rows = _build_exon_rows(catalog)
     cov_rows, jct_rows = _collect_coverage_and_junction_rows(
-        gene_records, config, preflight.valid_chroms, samples
+        gene_records, config, preflight.valid_chroms, samples, preflight.contig_lengths
     )
 
     events_ref = _write_parquet_table(event_rows, _EVENTS_SCHEMA, artifact_dir / "events.parquet")
@@ -854,9 +1040,8 @@ def write_result_artifacts(
     )
     sig_count = sum(1 for row in event_rows if bool(row["significant"]))
 
-    merged_contigs = dict(catalog.contig_lengths)
-    merged_contigs.update(preflight.contig_lengths)
-
+    # Authoritative reference lengths come ONLY from BAM headers, never annotation extents.
+    # Sequence SHA-256 remains None when no reference FASTA was provided.
     manifest = ResultArtifactManifest(
         idiffir_version=iDiffIR.__version__,
         python_version=platform.python_version(),
@@ -865,12 +1050,14 @@ def write_result_artifacts(
         coordinate_system=CoordinateSystem.ONE_BASED_CLOSED,
         reference=ReferenceIdentity(
             assembly=config.reference_assembly,
-            contigs=dict(sorted(merged_contigs.items())),
-            source_path=str(config.genemodel),
-            sha256=catalog.source_sha256,
+            contigs=dict(sorted(preflight.contig_lengths.items())),
+            contig_length_source="bam_header",
+            sequence_source_path=None,
+            sequence_sha256=None,
         ),
         annotation_path=str(config.genemodel),
         annotation_sha256=catalog.source_sha256 or compute_file_sha256(config.genemodel),
+        annotation_extents=dict(sorted(catalog.observed_contig_extents.items())),
         samples=tuple(samples),
         parameters=RunParametersSnapshot(
             factorlabels=config.factorlabels,
@@ -899,31 +1086,316 @@ def write_result_artifacts(
     return manifest_path
 
 
+def _load_and_check_table(
+    artifact_dir: Path,
+    ref: TableArtifactRef,
+    expected_schema: dict[str, pl.DataType],
+    *,
+    table_label: str,
+    verify_hashes: bool,
+) -> pl.DataFrame:
+    table_path = resolve_contained_artifact_path(artifact_dir, ref.filename)
+    if verify_hashes:
+        actual_sha = compute_file_sha256(table_path)
+        if actual_sha != ref.sha256:
+            raise ValueError(
+                f"Artifact SHA-256 mismatch for '{table_path}': "
+                f"expected {ref.sha256}, observed {actual_sha}."
+            )
+    frame = pl.read_parquet(table_path)
+    if frame.height != ref.row_count:
+        raise ValueError(
+            f"Artifact row_count mismatch for {table_label} ('{ref.filename}'): "
+            f"manifest declares {ref.row_count}, observed {frame.height}."
+        )
+    actual_cols = list(frame.columns)
+    expected_cols = list(expected_schema.keys())
+    if actual_cols != expected_cols:
+        raise ValueError(
+            f"Schema column mismatch for {table_label}: "
+            f"expected {expected_cols}, observed {actual_cols}."
+        )
+    for col, expected_dtype in expected_schema.items():
+        if frame.schema[col] != expected_dtype:
+            raise ValueError(
+                f"Schema dtype mismatch for {table_label}.{col}: "
+                f"expected {expected_dtype}, observed {frame.schema[col]}."
+            )
+    return frame
+
+
+def _validate_interval_rows(
+    frame: pl.DataFrame,
+    *,
+    table_label: str,
+    start_col: str,
+    end_col: str,
+    contigs: dict[str, int],
+    require_in_reference: bool,
+) -> None:
+    if frame.height == 0:
+        return
+    for row in frame.select(["chrom", start_col, end_col]).iter_rows():
+        chrom, start_val, end_val = row
+        if chrom is None or start_val is None or end_val is None:
+            raise ValueError(f"Null coordinate or chrom in {table_label}.")
+        chrom_s = str(chrom)
+        s_i = int(start_val)
+        e_i = int(end_val)
+        if s_i < 1 or e_i < s_i:
+            raise ValueError(
+                f"Invalid 1-based closed interval [{s_i}, {e_i}] in {table_label} on '{chrom_s}'."
+            )
+        if chrom_s in contigs:
+            if e_i > contigs[chrom_s]:
+                raise ValueError(
+                    f"Coordinate [{s_i}, {e_i}] in {table_label} exceeds reference contig "
+                    f"'{chrom_s}' length {contigs[chrom_s]}."
+                )
+        elif require_in_reference:
+            raise ValueError(
+                f"Table {table_label} references contig '{chrom_s}' absent from reference.contigs."
+            )
+
+
+def _validate_exons_table(
+    contigs: dict[str, int],
+    exons_df: pl.DataFrame,
+) -> dict[str, str]:
+    _validate_interval_rows(
+        exons_df,
+        table_label="exons",
+        start_col="exon_start",
+        end_col="exon_end",
+        contigs=contigs,
+        require_in_reference=False,
+    )
+    if exons_df.height > 0:
+        unique_exons = exons_df.select(["gene_id", "transcript_id", "exon_index"]).n_unique()
+        if unique_exons != exons_df.height:
+            raise ValueError("Duplicate (gene_id, transcript_id, exon_index) key in exons table.")
+        bad_exon_strands = set(exons_df["strand"].to_list()) - _VALID_STRANDS
+        if bad_exon_strands:
+            raise ValueError(f"Invalid strand values in exons table: {sorted(bad_exon_strands)}.")
+
+    gene_chrom_map: dict[str, str] = {}
+    for g_id, chrom in exons_df.select(["gene_id", "chrom"]).unique().iter_rows():
+        g_s = str(g_id)
+        c_s = str(chrom)
+        if g_s in gene_chrom_map and gene_chrom_map[g_s] != c_s:
+            raise ValueError(f"Gene '{g_s}' spans multiple chromosomes in exons table.")
+        gene_chrom_map[g_s] = c_s
+    return gene_chrom_map
+
+
+def _validate_exons_and_events(
+    manifest: ResultArtifactManifest,
+    exons_df: pl.DataFrame,
+    events_df: pl.DataFrame,
+) -> dict[str, str]:
+    contigs = manifest.reference.contigs
+    gene_chrom_map = _validate_exons_table(contigs, exons_df)
+    _validate_interval_rows(
+        events_df,
+        table_label="events",
+        start_col="event_start",
+        end_col="event_end",
+        contigs=contigs,
+        require_in_reference=False,
+    )
+    if events_df.height == 0:
+        return gene_chrom_map
+
+    if events_df["event_id"].null_count() > 0:
+        raise ValueError("Null event_id found in events table.")
+    if events_df["event_id"].n_unique() != events_df.height:
+        raise ValueError("Duplicate event_id keys found in events table.")
+    bad_event_strands = set(events_df["strand"].to_list()) - _VALID_STRANDS
+    if bad_event_strands:
+        raise ValueError(f"Invalid strand values in events table: {sorted(bad_event_strands)}.")
+    for g_id, chrom, status in events_df.select(["gene_id", "chrom", "status"]).iter_rows():
+        g_s, c_s = str(g_id), str(chrom)
+        if g_s not in gene_chrom_map or gene_chrom_map[g_s] != c_s:
+            raise ValueError(f"Event gene reference ({g_s}, {c_s}) does not match exons table.")
+        if c_s not in contigs and str(status) == EventStatus.TESTED.value:
+            raise ValueError(
+                f"Tested event for gene '{g_s}' references contig '{c_s}' missing from reference."
+            )
+    return gene_chrom_map
+
+
+def _validate_population_consistency(
+    manifest: ResultArtifactManifest,
+    events_df: pl.DataFrame,
+) -> None:
+    valid_statuses = {status.value for status in EventStatus}
+    tested = untested = unassessable = significant = 0
+    for row in events_df.select(["status", "significant", "p_value", "adj_p_value"]).iter_rows():
+        status_raw, sig_val, p_val, adj_val = row
+        status_s = str(status_raw)
+        if status_s not in valid_statuses:
+            raise ValueError(f"Invalid event status '{status_s}' in events table.")
+        if status_s == EventStatus.TESTED.value:
+            tested += 1
+            if p_val is None or adj_val is None:
+                raise ValueError("Tested event row has null p_value or adj_p_value.")
+        elif status_s == EventStatus.UNTESTED.value:
+            untested += 1
+            if bool(sig_val):
+                raise ValueError("Untested event row cannot be marked significant.")
+        else:
+            unassessable += 1
+            if bool(sig_val):
+                raise ValueError("Unassessable event row cannot be marked significant.")
+        if bool(sig_val):
+            significant += 1
+
+    pop = manifest.population
+    observed = (events_df.height, tested, untested, unassessable, significant)
+    declared = (pop.total_events, pop.tested, pop.untested, pop.unassessable, pop.significant)
+    if observed != declared:
+        raise ValueError(
+            f"Population summary mismatch: manifest declares (total, tested, untested, "
+            f"unassessable, significant)={declared}, observed={observed}."
+        )
+
+
+def _validate_sample_foreign_keys(
+    frame: pl.DataFrame,
+    *,
+    table_label: str,
+    value_col: str,
+    min_allowed: int,
+    sample_lookup: Mapping[str, tuple[str, str]],
+    gene_chrom_map: dict[str, str],
+) -> None:
+    if frame.height == 0:
+        return
+    min_val = frame[value_col].min()
+    if min_val is None or int(min_val) < min_allowed:  # type: ignore[arg-type]
+        raise ValueError(f"Invalid {value_col} (< {min_allowed}) found in {table_label} table.")
+    cols = ["gene_id", "chrom", "sample_id", "condition_id", "condition_label"]
+    for g_id, chrom, s_id, c_id, c_lbl in frame.select(cols).unique().iter_rows():
+        s_key = str(s_id)
+        if s_key not in sample_lookup:
+            raise ValueError(f"{table_label} table references undeclared sample_id '{s_key}'.")
+        if sample_lookup[s_key] != (str(c_id), str(c_lbl)):
+            raise ValueError(
+                f"{table_label} sample '{s_key}' condition metadata ({c_id}, {c_lbl}) "
+                f"conflicts with manifest {sample_lookup[s_key]}."
+            )
+        if gene_chrom_map.get(str(g_id)) != str(chrom):
+            raise ValueError(f"{table_label} gene reference ({g_id}, {chrom}) missing from exons.")
+
+
+def _validate_sample_tables(
+    manifest: ResultArtifactManifest,
+    coverage_df: pl.DataFrame,
+    junctions_df: pl.DataFrame,
+    gene_chrom_map: dict[str, str],
+) -> None:
+    contigs = manifest.reference.contigs
+    _validate_interval_rows(
+        coverage_df,
+        table_label="coverage",
+        start_col="pos_start",
+        end_col="pos_end",
+        contigs=contigs,
+        require_in_reference=True,
+    )
+    _validate_interval_rows(
+        junctions_df,
+        table_label="junctions",
+        start_col="junction_start",
+        end_col="junction_end",
+        contigs=contigs,
+        require_in_reference=True,
+    )
+    sample_lookup = {s.sample_id: (s.condition_id, s.condition_label) for s in manifest.samples}
+    _validate_sample_foreign_keys(
+        coverage_df,
+        table_label="Coverage",
+        value_col="depth",
+        min_allowed=0,
+        sample_lookup=sample_lookup,
+        gene_chrom_map=gene_chrom_map,
+    )
+    _validate_sample_foreign_keys(
+        junctions_df,
+        table_label="Junctions",
+        value_col="count",
+        min_allowed=1,
+        sample_lookup=sample_lookup,
+        gene_chrom_map=gene_chrom_map,
+    )
+
+
+def load_result_bundle(
+    manifest_path: Path | str,
+    *,
+    verify_hashes: bool = True,
+) -> LoadedResultBundle:
+    """Load and rigorously validate a result-artifact bundle (containment + integrity).
+
+    Disabling ``verify_hashes`` skips only SHA-256 verification; path containment,
+    row-count agreement, schema checks, coordinate invariants, unique keys,
+    cross-table referential integrity, and population consistency are ALWAYS enforced.
+    """
+    resolved = Path(manifest_path)
+    if resolved.is_symlink():
+        raise ValueError(f"Refusing symlink manifest path: '{resolved}'.")
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Result manifest not found: {resolved}")
+
+    manifest = ResultArtifactManifest.model_validate_json(resolved.read_text(encoding="utf-8"))
+    base_dir = resolved.parent
+
+    events_df = _load_and_check_table(
+        base_dir,
+        manifest.events_table,
+        _EVENTS_SCHEMA,
+        table_label="events",
+        verify_hashes=verify_hashes,
+    )
+    exons_df = _load_and_check_table(
+        base_dir,
+        manifest.exons_table,
+        _EXONS_SCHEMA,
+        table_label="exons",
+        verify_hashes=verify_hashes,
+    )
+    coverage_df = _load_and_check_table(
+        base_dir,
+        manifest.coverage_table,
+        _COVERAGE_SCHEMA,
+        table_label="coverage",
+        verify_hashes=verify_hashes,
+    )
+    junctions_df = _load_and_check_table(
+        base_dir,
+        manifest.junctions_table,
+        _JUNCTIONS_SCHEMA,
+        table_label="junctions",
+        verify_hashes=verify_hashes,
+    )
+
+    gene_chrom_map = _validate_exons_and_events(manifest, exons_df, events_df)
+    _validate_population_consistency(manifest, events_df)
+    _validate_sample_tables(manifest, coverage_df, junctions_df, gene_chrom_map)
+
+    return LoadedResultBundle(
+        manifest=manifest,
+        events=events_df,
+        exons=exons_df,
+        coverage=coverage_df,
+        junctions=junctions_df,
+    )
+
+
 def load_result_manifest(
     manifest_path: Path | str,
     *,
     verify_hashes: bool = True,
 ) -> ResultArtifactManifest:
-    """Load, validate, and optionally hash-verify a result artifact manifest."""
-    path = Path(manifest_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Result artifact manifest not found: {path}")
-    manifest = ResultArtifactManifest.model_validate_json(path.read_text(encoding="utf-8"))
-    if verify_hashes:
-        base_dir = path.parent
-        for ref in (
-            manifest.events_table,
-            manifest.exons_table,
-            manifest.coverage_table,
-            manifest.junctions_table,
-        ):
-            table_path = base_dir / ref.filename
-            if not table_path.is_file():
-                raise FileNotFoundError(f"Missing Parquet artifact table: {table_path}")
-            actual = compute_file_sha256(table_path)
-            if actual != ref.sha256:
-                raise ValueError(
-                    f"Artifact table '{ref.filename}' SHA-256 mismatch: "
-                    f"expected {ref.sha256}, observed {actual}."
-                )
-    return manifest
+    """Load and fully validate a result-artifact manifest and its referenced Parquet tables."""
+    return load_result_bundle(manifest_path, verify_hashes=verify_hashes).manifest

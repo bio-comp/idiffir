@@ -1,20 +1,25 @@
 """Exact-outgoing-ref local pre-push qualification gate mirroring CPython 3.14 CI.
 
-Qualifies each actual outgoing commit SHA in a clean detached temporary Git
-worktree (never relying on the dirty working copy) and verifies:
+Qualifies EVERY actual outgoing commit SHA from the complete native Git
+``pre-push`` stdin stream (or explicit ``--ref`` arguments) in a clean detached
+temporary Git worktree. Never silently substitutes ``HEAD`` when outgoing ref
+identity is missing or truncated.
+
+Checks enforced per outgoing commit:
 1. Lockfile freshness and locked environment sync
 2. Strict compileall (SyntaxWarning as error)
 3. Ruff lint and format checks
 4. Strict repository-wide mypy
 5. Non-performance pytest + branch/subprocess coverage (>=85%)
 6. Reproducible wheel build (--no-build-isolation using locked hatchling)
-7. Locked wheel install outside the source tree + absent-SpliceGrapher/Matplotlib smoke
+7. Locked wheel install outside the source tree + deterministic scientific
+   end-to-end execution + absent-SpliceGrapher/Matplotlib verification
 """
 
 from __future__ import annotations
 
 import argparse
-import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,21 +29,47 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ZERO_SHA = "0" * 40
+_HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
-def parse_pre_push_shas(stdin_lines: Sequence[str]) -> list[str]:
-    """Parse unique non-delete outgoing local SHAs from Git pre-push hook stdin."""
+def parse_pre_push_stream(stdin_lines: Sequence[str]) -> tuple[list[str], int]:
+    """Parse complete native Git pre-push stdin lines strictly.
+
+    Each non-empty line must follow Git's 4-field format:
+    ``<local_ref> <local_sha> <remote_ref> <remote_sha>``.
+
+    Returns ``(unique_non_delete_shas, total_valid_ref_lines)``.
+    Raises ``ValueError`` on malformed lines or invalid 40-hex SHAs.
+    """
     shas: list[str] = []
     seen: set[str] = set()
-    for raw_line in stdin_lines:
-        parts = raw_line.strip().split()
-        if len(parts) < 2:
+    valid_lines = 0
+    for line_no, raw_line in enumerate(stdin_lines, start=1):
+        stripped = raw_line.strip()
+        if not stripped:
             continue
-        local_sha = parts[1]
+        parts = stripped.split()
+        if len(parts) != 4:
+            raise ValueError(
+                f"Malformed pre-push ref line {line_no}: expected 4 fields, got {len(parts)}."
+            )
+        _local_ref, local_sha, _remote_ref, remote_sha = parts
+        if not _HEX40_RE.match(local_sha) or not _HEX40_RE.match(remote_sha):
+            raise ValueError(
+                f"Malformed SHA on pre-push ref line {line_no}: "
+                f"local='{local_sha}', remote='{remote_sha}'."
+            )
+        valid_lines += 1
         if local_sha == ZERO_SHA or local_sha in seen:
             continue
         seen.add(local_sha)
         shas.append(local_sha)
+    return shas, valid_lines
+
+
+def parse_pre_push_shas(stdin_lines: Sequence[str]) -> list[str]:
+    """Parse unique non-delete outgoing local SHAs from valid Git pre-push stdin lines."""
+    shas, _count = parse_pre_push_stream(stdin_lines)
     return shas
 
 
@@ -74,8 +105,8 @@ def _qualify_wheel_outside_tree(worktree: Path) -> int:
 
         venv_dir = tmp_root / "venv"
         rc = _run_step(
-            "wheel venv create",
-            ["uv", "venv", str(venv_dir), "--python", "3.14"],
+            "outside-tree wheel venv creation",
+            ["uv", "venv", "--python", "3.14", str(venv_dir)],
             cwd=tmp_root,
         )
         if rc != 0:
@@ -83,16 +114,15 @@ def _qualify_wheel_outside_tree(worktree: Path) -> int:
 
         venv_python = venv_dir / "bin" / "python"
         rc = _run_step(
-            "locked wheel install",
+            "outside-tree locked wheel install",
             [
                 "uv",
                 "pip",
                 "install",
                 "--python",
                 str(venv_python),
-                "-c",
+                "--constraint",
                 str(constraints),
-                "--force-reinstall",
                 str(wheel),
             ],
             cwd=tmp_root,
@@ -100,52 +130,65 @@ def _qualify_wheel_outside_tree(worktree: Path) -> int:
         if rc != 0:
             return rc
 
-        smoke_code = (
-            "import importlib.util, iDiffIR; "
-            "assert importlib.util.find_spec('iDiffIR.SpliceGrapher') is None; "
-            "assert importlib.util.find_spec('matplotlib') is None; "
-            "print('wheel_ok', iDiffIR.__version__)"
-        )
         rc = _run_step(
-            "outside-tree wheel import smoke", [str(venv_python), "-c", smoke_code], cwd=tmp_root
+            "outside-tree installed-wheel scientific E2E fixture",
+            [
+                str(venv_python),
+                "-m",
+                "scripts.wheel_scientific_smoke",
+                str(worktree),
+            ],
+            cwd=tmp_root,
         )
         if rc != 0:
             return rc
 
-        cli_bin = venv_dir / "bin" / "idiffir.py"
-        return _run_step("outside-tree CLI help smoke", [str(cli_bin), "--help"], cwd=tmp_root)
+        return _run_step(
+            "outside-tree CLI help smoke",
+            [str(venv_dir / "bin" / "idiffir.py"), "--help"],
+            cwd=tmp_root,
+        )
 
 
 def qualify_commit(repo_root: Path, commit_sha: str) -> int:
-    """Qualify one exact commit SHA in a clean detached temporary worktree."""
-    resolved = subprocess.run(
+    """Qualify one exact commit SHA in a clean detached temporary Git worktree."""
+    rev_cp = subprocess.run(
         ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{commit_sha}^{{commit}}"],
         capture_output=True,
         text=True,
         check=False,
     )
-    if resolved.returncode != 0:
-        sys.stderr.write(f"[pre-push] Invalid commit ref '{commit_sha}': {resolved.stderr}\n")
+    if rev_cp.returncode != 0:
+        sys.stderr.write(f"[pre-push] FAILED: unable to resolve commit '{commit_sha}'\n")
         return 1
-    exact_sha = resolved.stdout.strip()
-    sys.stderr.write(f"[pre-push] Qualifying exact commit {exact_sha}\n")
+    resolved_sha = rev_cp.stdout.strip()
+    sys.stderr.write(f"[pre-push] Qualifying exact commit {resolved_sha}\n")
 
     tmp_parent = Path(tempfile.mkdtemp(prefix="idiffir_prepush_wt_"))
-    wt_dir = tmp_parent / "checkout"
-    added = False
+    wt_path = tmp_parent / "checkout"
+    added_worktree = False
     try:
         add_cp = subprocess.run(
-            ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(wt_dir), exact_sha],
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "worktree",
+                "add",
+                "--detach",
+                str(wt_path),
+                resolved_sha,
+            ],
             capture_output=True,
             text=True,
             check=False,
         )
         if add_cp.returncode != 0:
-            sys.stderr.write(f"[pre-push] Failed to create clean worktree: {add_cp.stderr}\n")
-            return add_cp.returncode
-        added = True
+            sys.stderr.write(f"[pre-push] FAILED: git worktree add failed:\n{add_cp.stderr}\n")
+            return 1
+        added_worktree = True
 
-        checks: tuple[tuple[str, list[str]], ...] = (
+        steps: list[tuple[str, list[str]]] = [
             ("uv lock --check", ["uv", "lock", "--check"]),
             ("uv sync --locked --group dev", ["uv", "sync", "--locked", "--group", "dev"]),
             (
@@ -171,31 +214,20 @@ def qualify_commit(repo_root: Path, commit_sha: str) -> int:
             ("mypy", ["uv", "run", "--no-sync", "mypy", "iDiffIR", "scripts", "tests"]),
             (
                 "pytest + coverage",
-                [
-                    "uv",
-                    "run",
-                    "--no-sync",
-                    "pytest",
-                    "-m",
-                    "not performance",
-                    "--cov",
-                    "--cov-report=term",
-                ],
+                ["uv", "run", "--no-sync", "pytest", "-m", "not performance", "--cov"],
             ),
-            (
-                "uv build --wheel --no-build-isolation",
-                ["uv", "build", "--wheel", "--no-build-isolation"],
-            ),
-        )
-        for label, cmd in checks:
-            rc = _run_step(label, cmd, cwd=wt_dir)
+            ("wheel build", ["uv", "build", "--wheel", "--no-build-isolation"]),
+        ]
+        for label, cmd in steps:
+            rc = _run_step(label, cmd, cwd=wt_path)
             if rc != 0:
                 return rc
-        return _qualify_wheel_outside_tree(wt_dir)
+
+        return _qualify_wheel_outside_tree(wt_path)
     finally:
-        if added:
+        if added_worktree:
             subprocess.run(
-                ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt_dir)],
+                ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt_path)],
                 capture_output=True,
                 check=False,
             )
@@ -203,7 +235,11 @@ def qualify_commit(repo_root: Path, commit_sha: str) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Qualify all outgoing refs (from --ref, pre-push stdin, or HEAD)."""
+    """Qualify every outgoing commit from ``--ref`` or complete native ``--from-stdin`` stream.
+
+    Fails closed (exit code 2) if outgoing ref identity cannot be established;
+    never silently substitutes ``HEAD``.
+    """
     parser = argparse.ArgumentParser(
         description="Qualify exact outgoing Git commit SHA(s) in clean detached worktrees."
     )
@@ -214,40 +250,59 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Explicit commit SHA/ref to qualify (may be repeated)",
     )
     parser.add_argument(
+        "--from-stdin",
+        action="store_true",
+        help="Read the complete native Git pre-push stdin ref stream",
+    )
+    parser.add_argument(
         "--repo",
         type=Path,
         default=ROOT,
         help="Repository path [default: repo root]",
     )
-    args, _extra = parser.parse_known_args(argv)
+    args = parser.parse_args(argv)
 
     target_refs: list[str] = list(args.ref)
-    stdin_lines: list[str] = []
-    if not target_refs and not sys.stdin.isatty():
-        stdin_lines = sys.stdin.readlines()
-        target_refs = parse_pre_push_shas(stdin_lines)
-    if not target_refs:
-        env_ref = (
-            os.environ.get("PRE_COMMIT_TO_REF")
-            or os.environ.get("PRE_COMMIT_SOURCE")
-            or os.environ.get("PREK_TO_REF")
-        )
-        if env_ref == ZERO_SHA:
-            sys.stderr.write("[pre-push] Remote ref delete only; nothing to qualify.\n")
+    if args.from_stdin:
+        if sys.stdin.isatty():
+            sys.stderr.write(
+                "[pre-push] REFUSED: --from-stdin requires a piped Git pre-push ref stream.\n"
+            )
+            return 2
+        raw_lines = sys.stdin.readlines()
+        try:
+            stdin_shas, valid_count = parse_pre_push_stream(raw_lines)
+        except ValueError as exc:
+            sys.stderr.write(f"[pre-push] REFUSED: {exc}\n")
+            return 2
+        if valid_count == 0:
+            sys.stderr.write(
+                "[pre-push] REFUSED: empty pre-push stdin stream; complete outgoing ref set "
+                "cannot be established (e.g., prek 0.5.10 drops multi-ref stdin). "
+                "Configure native hooks via 'git config core.hooksPath .githooks' or pass "
+                "explicit --ref <sha>.\n"
+            )
+            return 2
+        if not stdin_shas:
+            sys.stderr.write("[pre-push] Delete-only push stream; no commits to qualify.\n")
             return 0
-        if env_ref:
-            target_refs = [env_ref]
-    if not target_refs and stdin_lines:
-        sys.stderr.write("[pre-push] Only delete refs in pre-push stdin; nothing to qualify.\n")
-        return 0
+        target_refs.extend(stdin_shas)
+
     if not target_refs:
-        target_refs = ["HEAD"]
+        sys.stderr.write(
+            "[pre-push] REFUSED: no outgoing commit refs supplied. "
+            "Pass --from-stdin (from native Git pre-push hook) or explicit --ref <sha>; "
+            "refusing to silently substitute HEAD.\n"
+        )
+        return 2
 
     for ref in target_refs:
         rc = qualify_commit(args.repo, ref)
         if rc != 0:
             return rc
-    sys.stderr.write("[pre-push] All required exact-ref local checks passed.\n")
+    sys.stderr.write(
+        f"[pre-push] All required exact-ref checks passed for {len(target_refs)} outgoing ref(s).\n"
+    )
     return 0
 
 

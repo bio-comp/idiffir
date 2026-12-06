@@ -30,12 +30,13 @@ def test_load_annotations_reads_gff3_and_gtf(tmp_path: Path) -> None:
     assert gff3_catalog.coordinate_system is CoordinateSystem.ONE_BASED_CLOSED
     assert gff3_catalog.reference_assembly == "synth_v1"
     assert gff3_catalog.source_sha256 is not None and len(gff3_catalog.source_sha256) == 64
-    assert {gene.gene_id for gene in gff3_catalog.all_genes()} == {"GENE1", "GENE2"}
-    assert {gene.gene_id for gene in gtf_catalog.all_genes()} == {"GENE_GTF"}
+    assert {gene.gene_id for gene in gff3_catalog.all_genes()} == {"gene1", "gene2"}
+    assert {gene.gene_id for gene in gtf_catalog.all_genes()} == {"gene_gtf"}
 
     ref_id = gff3_catalog.reference_identity()
     assert ref_id.assembly == "synth_v1"
-    assert "chr1" in ref_id.contigs
+    assert ref_id.contigs == {}
+    assert "chr1" in gff3_catalog.observed_contig_extents
 
 
 @pytest.mark.integration
@@ -55,9 +56,9 @@ def test_load_annotations_writes_zero_based_bed_intron_cache(tmp_path: Path) -> 
     ]
     assert rows
     assert all(len(row) == 7 for row in rows)
-    assert {row[3] for row in rows} == {"GENE1", "GENE2"}
+    assert {row[3] for row in rows} == {"gene1", "gene2"}
     # Independently check 1-based closed intron [101, 200] -> 0-based half-open BED [100, 200)
-    g1_row = next(row for row in rows if row[3] == "GENE1")
+    g1_row = next(row for row in rows if row[3] == "gene1")
     assert (int(g1_row[1]), int(g1_row[2])) == (100, 200)
 
 
@@ -96,7 +97,8 @@ def test_annotation_handles_cds_only_minus_strand_and_rejects_malformed(tmp_path
         encoding="utf-8",
     )
     catalog = load_annotations(minus_gff)
-    gene = catalog.gene_by_id("gm1")
+    assert catalog.gene_by_id("gm1") is None
+    gene = catalog.gene_by_id("GM1")
     assert gene is not None
     assert gene.strand is Strand.MINUS
     graph = build_gene_splice_graph(gene)
@@ -109,7 +111,7 @@ def test_annotation_handles_cds_only_minus_strand_and_rejects_malformed(tmp_path
 
     empty_gff = tmp_path / "empty.gff3"
     empty_gff.write_text("", encoding="utf-8")
-    with pytest.raises(ValueError, match="empty"):
+    with pytest.raises(ValueError, match="No valid genes"):
         load_annotations(empty_gff)
 
     ambiguous_gff = tmp_path / "ambiguous_chrom.gff3"
@@ -119,10 +121,10 @@ def test_annotation_handles_cds_only_minus_strand_and_rejects_malformed(tmp_path
         "chr2\tsynth\texon\t1\t50\t.\t+\t.\tID=e2;Parent=T2;gene_id=G_AMB\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="Ambiguous chromosome assignment"):
+    with pytest.raises(ValueError, match="Conflicting chromosome"):
         load_annotations(ambiguous_gff)
 
-    with pytest.raises(ValueError, match="Invalid 1-based closed interval"):
+    with pytest.raises(ValueError, match="Invalid 1-based closed exon interval"):
         Exon(start=100, end=50, chrom="chr1", strand=Strand.PLUS)
 
 
@@ -161,19 +163,24 @@ def test_reference_sequence_store_coordinates_strand_and_errors(tmp_path: Path) 
         assert store.contigs() == {"Chr1": 14}
         ident = store.reference_identity()
         assert ident.assembly == "test_asm"
-        assert ident.sha256 is not None and len(ident.sha256) == 64
+        assert ident.sequence_sha256 is not None and len(ident.sequence_sha256) == 64
 
         # 1-based closed [1, 4] == 0-based half-open [0, 4) == "ACGT"
-        assert store.fetch_one_based_closed("chr1", 1, 4, strand=Strand.PLUS) == "ACGT"
+        with pytest.raises(KeyError):
+            store.fetch_one_based_closed("chr1", 1, 4, strand=Strand.PLUS)
+        assert (
+            store.fetch_one_based_closed("chr1", 1, 4, strand=Strand.PLUS, allow_case_alias=True)
+            == "ACGT"
+        )
         assert store.fetch_zero_based_half_open("Chr1", 0, 4, strand=Strand.PLUS) == "ACGT"
         # Minus strand reverse complement of "ACGT" is "ACGT"; of "TTGC" ([5,8]) is "GCAA"
-        assert store.fetch_one_based_closed("chr1", 5, 8, strand=Strand.PLUS) == "TTGC"
-        assert store.fetch_one_based_closed("chr1", 5, 8, strand=Strand.MINUS) == "GCAA"
+        assert store.fetch_one_based_closed("Chr1", 5, 8, strand=Strand.PLUS) == "TTGC"
+        assert store.fetch_one_based_closed("Chr1", 5, 8, strand=Strand.MINUS) == "GCAA"
 
         with pytest.raises(KeyError, match="not found"):
             store.fetch_one_based_closed("chr_missing", 1, 4)
-        with pytest.raises(ValueError, match="out of bounds"):
-            store.fetch_one_based_closed("chr1", 1, 99)
+        with pytest.raises(ValueError, match="Invalid 1-based closed interval"):
+            store.fetch_one_based_closed("Chr1", 1, 99)
 
     with pytest.raises(FileNotFoundError):
         ReferenceSequenceStore(tmp_path / "missing.fa")

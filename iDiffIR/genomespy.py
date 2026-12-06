@@ -1,14 +1,19 @@
 """GenomeSpy 1.3.0 declarative specification builder over iDiffIR result artifacts.
 
 Generates synchronized multi-track GenomeSpy JSON specifications directly from
-versioned iDiffIR result artifacts (``manifest.json`` + Parquet tables) without
-any legacy plotting backend (Matplotlib/Seaborn/Plotly) or Evidiome runtime
-dependency.
+versioned, integrity-verified iDiffIR result artifacts (``manifest.json`` +
+Parquet tables) without any legacy plotting backend (Matplotlib/Seaborn/Plotly)
+or Evidiome runtime dependency.
 
-Coordinate contract:
+Coordinate & identity contracts:
 - iDiffIR artifacts store **1-based closed** genomic intervals ``[start, end]``.
 - GenomeSpy ``locus`` tracks consume **0-based half-open** intervals
   ``[start - 1, end)``, converted explicitly by :func:`to_genomespy_interval`.
+- Reference contig lengths are emitted verbatim from authoritative
+  ``manifest.reference.contigs``; missing contigs, out-of-range loci, and
+  unresolved assembly identities fail closed.
+- Immutable ``sample_id`` and ``condition_id`` govern track identity and visual
+  grouping so colliding display labels never create ambiguity.
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ from pathlib import Path
 import polars as pl
 
 from iDiffIR.annotation import compute_file_sha256
-from iDiffIR.results import ResultArtifactManifest, load_result_manifest
+from iDiffIR.results import ResultArtifactManifest, load_result_bundle
 
 GENOMESPY_SCHEMA_VERSION = "1.3.0"
 
@@ -181,27 +186,29 @@ def _coverage_tracks(
             {
                 "chrom": str(row["chrom"]),
                 "sample_id": sample.sample_id,
-                "factor": sample.factor,
+                "condition_id": sample.condition_id,
+                "condition_label": sample.condition_label,
                 "start": to_genomespy_interval(int(row["pos_start"]), int(row["pos_end"]))[0],
                 "end": to_genomespy_interval(int(row["pos_start"]), int(row["pos_end"]))[1],
                 "depth": int(row["depth"]),
             }
             for row in sample_df.to_dicts()
         ]
-        fill_color = (
-            "#0f766e" if sample.factor == manifest.parameters.factorlabels[0] else "#7c3aed"
-        )
+        color = "#0f766e" if sample.condition_id == "factor1" else "#7c3aed"
         tracks.append(
             {
                 "name": f"coverage_{sample.sample_id}",
-                "title": {"text": f"Depth: {sample.sample_id}", "orient": "left"},
-                "height": 56,
+                "title": {
+                    "text": f"{sample.condition_label} [{sample.sample_id}]",
+                    "orient": "left",
+                },
+                "height": 48,
                 "data": {"values": records},
-                "mark": {"type": "rect", "color": fill_color, "minWidth": 1},
+                "mark": {"type": "rect", "color": color, "minWidth": 1},
                 "encoding": {
                     "x": {"chrom": "chrom", "pos": "start", "type": "locus"},
                     "x2": {"chrom": "chrom", "pos": "end"},
-                    "y": {"field": "depth", "type": "quantitative", "scale": {"zero": True}},
+                    "y": {"field": "depth", "type": "quantitative", "title": "Depth"},
                     "y2": {"datum": 0},
                 },
             }
@@ -214,7 +221,8 @@ def _junctions_track(junctions_df: pl.DataFrame, *, gene_id: str) -> dict[str, o
         {
             "chrom": str(row["chrom"]),
             "sample_id": str(row["sample_id"]),
-            "factor": str(row["factor"]),
+            "condition_id": str(row["condition_id"]),
+            "condition_label": str(row["condition_label"]),
             "start": to_genomespy_interval(int(row["junction_start"]), int(row["junction_end"]))[0],
             "end": to_genomespy_interval(int(row["junction_start"]), int(row["junction_end"]))[1],
             "count": int(row["count"]),
@@ -235,7 +243,7 @@ def _junctions_track(junctions_df: pl.DataFrame, *, gene_id: str) -> dict[str, o
                 "type": "quantitative",
                 "scale": {"range": [1.0, 5.0]},
             },
-            "color": {"field": "factor", "type": "nominal"},
+            "color": {"field": "condition_id", "type": "nominal"},
         },
     }
 
@@ -249,49 +257,57 @@ def build_locus_genomespy_spec(
 ) -> dict[str, object]:
     """Build a GenomeSpy 1.3.0 multi-track visualization spec for one gene locus."""
     resolved_manifest = Path(manifest_path)
-    manifest = load_result_manifest(resolved_manifest, verify_hashes=verify_hashes)
+    bundle = load_result_bundle(resolved_manifest, verify_hashes=verify_hashes)
+    manifest = bundle.manifest
 
+    if not manifest.reference.is_assembly_resolved:
+        raise ValueError(
+            f"Reference assembly identity is unresolved ('{manifest.reference.assembly}'). "
+            "Provide an explicit --assembly before exporting GenomeSpy specifications."
+        )
     if expected_assembly is not None and manifest.reference.assembly != expected_assembly:
         raise ValueError(
             f"Reference assembly mismatch: manifest declares '{manifest.reference.assembly}', "
             f"but caller requested '{expected_assembly}'."
         )
 
-    target_gene = gene_id.upper()
-    base_dir = resolved_manifest.parent
-    exons_df = pl.read_parquet(base_dir / manifest.exons_table.filename).filter(
-        pl.col("gene_id") == target_gene
-    )
+    exons_df = bundle.exons.filter(pl.col("gene_id") == gene_id)
     if exons_df.height == 0:
-        raise ValueError(f"Gene '{target_gene}' not found in '{manifest.exons_table.filename}'.")
+        raise ValueError(f"Gene '{gene_id}' not found in '{manifest.exons_table.filename}'.")
 
-    events_df = pl.read_parquet(base_dir / manifest.events_table.filename).filter(
-        pl.col("gene_id") == target_gene
-    )
-    coverage_df = pl.read_parquet(base_dir / manifest.coverage_table.filename).filter(
-        pl.col("gene_id") == target_gene
-    )
-    junctions_df = pl.read_parquet(base_dir / manifest.junctions_table.filename).filter(
-        pl.col("gene_id") == target_gene
-    )
+    events_df = bundle.events.filter(pl.col("gene_id") == gene_id)
+    coverage_df = bundle.coverage.filter(pl.col("gene_id") == gene_id)
+    junctions_df = bundle.junctions.filter(pl.col("gene_id") == gene_id)
 
     chrom = str(exons_df["chrom"][0])
+    if chrom not in manifest.reference.contigs:
+        raise ValueError(
+            f"Gene '{gene_id}' is on contig '{chrom}', which is absent from authoritative "
+            "manifest.reference.contigs; refusing to fabricate contig length."
+        )
+    contig_length = int(manifest.reference.contigs[chrom])
+
     min_pos_1b = int(exons_df["exon_start"].min())  # type: ignore[arg-type]
     max_pos_1b = int(exons_df["exon_end"].max())  # type: ignore[arg-type]
     view_start, view_end = to_genomespy_interval(min_pos_1b, max_pos_1b)
+    if view_end > contig_length:
+        raise ValueError(
+            f"Locus '{gene_id}' span [{min_pos_1b}, {max_pos_1b}] on '{chrom}' "
+            f"exceeds authoritative reference contig length {contig_length}."
+        )
 
+    # Preserve authoritative reference contig lengths verbatim — never inflate or fabricate.
     contigs = [
-        {"name": contig_name, "size": max(int(contig_len), view_end)}
+        {"name": contig_name, "size": int(contig_len)}
         for contig_name, contig_len in sorted(manifest.reference.contigs.items())
     ]
-    if not any(item["name"] == chrom for item in contigs):
-        contigs.append({"name": chrom, "size": view_end})
 
     assembly_name = manifest.reference.assembly
     manifest_sha = compute_file_sha256(resolved_manifest)
     description = (
         f"iDiffIR {manifest.idiffir_version} ({manifest.estimator_version}) | "
-        f"gene={target_gene} | assembly={assembly_name} | "
+        f"gene={gene_id} | assembly={assembly_name} | "
+        f"contig_lengths={manifest.reference.contig_length_source} | "
         f"coords=1-based-closed->0-based-half-open | "
         f"manifest_sha256={manifest_sha[:16]} | "
         f"annotation_sha256={manifest.annotation_sha256[:16]} | "
@@ -301,19 +317,23 @@ def build_locus_genomespy_spec(
     tracks: list[dict[str, object]] = [
         _exon_track(
             exons_df,
-            gene_id=target_gene,
+            gene_id=gene_id,
             chrom=chrom,
             view_start=view_start,
             view_end=view_end,
         ),
-        _events_track(events_df, gene_id=target_gene),
+        _events_track(events_df, gene_id=gene_id),
         *_coverage_tracks(coverage_df, manifest),
-        _junctions_track(junctions_df, gene_id=target_gene),
+        _junctions_track(junctions_df, gene_id=gene_id),
     ]
 
     return {
         "description": description,
-        "genomes": {assembly_name: {"contigs": contigs}},
+        "genomes": {
+            assembly_name: {
+                "contigs": contigs,
+            }
+        },
         "assembly": assembly_name,
         "resolve": {"scale": {"x": "shared"}},
         "vconcat": tracks,
@@ -328,14 +348,14 @@ def write_locus_genomespy_spec(
     expected_assembly: str | None = None,
     verify_hashes: bool = True,
 ) -> Path:
-    """Serialize one validated GenomeSpy 1.3.0 locus specification to JSON."""
+    """Build and write a GenomeSpy 1.3.0 JSON specification file for ``gene_id``."""
     spec = build_locus_genomespy_spec(
         manifest_path,
         gene_id=gene_id,
         expected_assembly=expected_assembly,
         verify_hashes=verify_hashes,
     )
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(spec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return out
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(spec, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+    return target

@@ -1,4 +1,4 @@
-default_install_hook_types: [pre-commit, pre-push]
+default_install_hook_types: [pre-commit]
 repos:
   - repo: local
     hooks:
@@ -15,8 +15,8 @@ repos:
         types_or: [python, pyi]
         stages: [pre-commit]
       - id: full-local-gate
-        name: Qualify exact outgoing commit SHA(s) before push
-        entry: uv run --locked python scripts/check_before_push.py
+        name: Qualify complete outgoing commit ref stream (fail closed without stdin)
+        entry: uv run --locked python scripts/check_before_push.py --from-stdin
         language: system
         pass_filenames: false
         always_run: true

@@ -10,8 +10,10 @@ AND OpenTelemetry OTLP environment exporters (``OTEL_EXPORTER_OTLP_*`` /
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
+from types import TracebackType
 from typing import Literal
 
 import logfire
@@ -40,6 +42,7 @@ _OTEL_EXPORTER_DISABLE_ENV: dict[str, str | None] = {
 }
 
 _active_logger: logfire.Logfire | None = None
+_bootstrap_disabled: bool = False
 
 
 def _to_logfire_level(level: LogLevel | str) -> LogfireLevelName:
@@ -83,52 +86,65 @@ def configure_observability(
     settings: ObservabilitySettings | None = None,
     *,
     local: bool = False,
-) -> logfire.Logfire:
-    """Configure Logfire explicitly with non-exporting defaults and secret scrubbing."""
-    global _active_logger
+    fail_open: bool = True,
+) -> logfire.Logfire | None:
+    """Configure Logfire explicitly with non-exporting defaults and bootstrap isolation."""
+    global _active_logger, _bootstrap_disabled
 
-    resolved = settings if settings is not None else ObservabilitySettings()
-    min_level = _to_logfire_level(resolved.log_level)
-    console_cfg: ConsoleOptions | Literal[False] = (
-        ConsoleOptions(min_log_level=min_level) if resolved.console_logging else False
-    )
-    scrubbing_cfg = ScrubbingOptions(extra_patterns=list(resolved.scrub_extra_patterns))
-
-    send_flag: bool = bool(resolved.send_to_logfire)
-
-    def _do_configure() -> logfire.Logfire:
-        return logfire.configure(
-            local=local,
-            send_to_logfire=send_flag,
-            token=None,
-            api_key=None,
-            service_name=resolved.service_name,
-            console=console_cfg,
-            scrubbing=scrubbing_cfg,
-            min_level=min_level,
-            metrics=False,
-            distributed_tracing=False,
-            inspect_arguments=False,
-            fleet=False,
+    try:
+        resolved = settings if settings is not None else ObservabilitySettings()
+        min_level = _to_logfire_level(resolved.log_level)
+        console_cfg: ConsoleOptions | Literal[False] = (
+            ConsoleOptions(min_log_level=min_level) if resolved.console_logging else False
         )
+        scrubbing_cfg = ScrubbingOptions(extra_patterns=list(resolved.scrub_extra_patterns))
+        send_flag: bool = bool(resolved.send_to_logfire)
 
-    if not send_flag:
-        # Block both Logfire hosted export and OTLP env-triggered export.
-        with _suppress_otel_otlp_env():
+        def _do_configure() -> logfire.Logfire:
+            return logfire.configure(
+                local=local,
+                send_to_logfire=send_flag,
+                token=None,
+                api_key=None,
+                service_name=resolved.service_name,
+                console=console_cfg,
+                scrubbing=scrubbing_cfg,
+                min_level=min_level,
+                metrics=False,
+                distributed_tracing=False,
+                inspect_arguments=False,
+                fleet=False,
+            )
+
+        if not send_flag:
+            # Block both Logfire hosted export and OTLP env-triggered export.
+            with _suppress_otel_otlp_env():
+                instance = _do_configure()
+        else:
             instance = _do_configure()
-    else:
-        instance = _do_configure()
 
-    if not local:
-        _active_logger = instance
-    return instance
+        if not local:
+            _active_logger = instance
+            _bootstrap_disabled = False
+        return instance
+    except Exception as exc:
+        if not local:
+            _active_logger = None
+            _bootstrap_disabled = True
+        if not fail_open:
+            raise
+        sys.stderr.write(
+            f"[observability] Bootstrap failed ({type(exc).__name__}); "
+            "continuing with observability disabled.\n"
+        )
+        return None
 
 
-def get_logger() -> logfire.Logfire:
-    """Return the configured Logfire instance, initializing a safe local default."""
+def get_logger() -> logfire.Logfire | None:
+    """Return the configured Logfire instance, or ``None`` if bootstrap failed."""
     global _active_logger
-    if _active_logger is None:
-        _active_logger = configure_observability(ObservabilitySettings())
+    if _active_logger is None and not _bootstrap_disabled:
+        _active_logger = configure_observability()
     return _active_logger
 
 
@@ -142,6 +158,8 @@ def emit_event(
     """Emit a structured diagnostic event without allowing observability to break callers."""
     try:
         target = logger if logger is not None else get_logger()
+        if target is None:
+            return
         target.log(_to_logfire_level(level), event_name, attributes=dict(fields))
     except Exception:
         return
@@ -177,14 +195,19 @@ def operation_span(
     entered = False
     try:
         target = logger if logger is not None else get_logger()
-        span_cm = target.span(span_name, _level="info", **fields)  # type: ignore[arg-type]
-        span_cm.__enter__()
-        entered = True
+        if target is not None:
+            span_cm = target.span(span_name, _level="info", **fields)  # type: ignore[arg-type]
+            span_cm.__enter__()
+            entered = True
     except Exception:
         span_cm = None
         entered = False
 
-    domain_exc: tuple[type[BaseException] | None, BaseException | None, object] = (None, None, None)
+    domain_exc: tuple[type[BaseException] | None, BaseException | None, TracebackType | None] = (
+        None,
+        None,
+        None,
+    )
     try:
         yield
     except BaseException as exc:

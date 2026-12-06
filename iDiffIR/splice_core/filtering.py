@@ -85,6 +85,7 @@ class SpliceSiteModelMetadata(BaseModel):
     ngram_min: int = Field(ge=1)
     ngram_max: int = Field(ge=1)
     schema_version: str = SCHEMA_VERSION
+    serializer: Literal["skops"] = "skops"
     sklearn_version: str | None = None
     artifact_filename: str | None = None
     artifact_sha256: str | None = None
@@ -184,8 +185,99 @@ class _SequenceModel(Protocol):
         """Return decision-function scores for sequence strings."""
 
 
-def _validate_loaded_pipeline(loaded: object) -> _SequenceModel:
-    """Verify a deserialized skops object is a fitted CountVectorizer->Scaler->SVC Pipeline."""
+def _parse_major_minor(version: str) -> tuple[int, int]:
+    parts = version.strip().split(".")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise ValueError(f"Invalid scikit-learn version string: '{version}'.")
+    return int(parts[0]), int(parts[1])
+
+
+def _validate_runtime_compatibility(metadata: SpliceSiteModelMetadata) -> None:
+    import sklearn
+
+    if metadata.sklearn_version is None:
+        return
+    expected_mm = _parse_major_minor(metadata.sklearn_version)
+    runtime_mm = _parse_major_minor(sklearn.__version__)
+    if expected_mm != runtime_mm:
+        raise ValueError(
+            f"Incompatible scikit-learn version: artifact built with "
+            f"{metadata.sklearn_version}, runtime is {sklearn.__version__}."
+        )
+
+
+def _validate_pipeline_semantics(
+    vectorizer: object,
+    scaler: object,
+    svc: object,
+    loaded: object,
+    metadata: SpliceSiteModelMetadata,
+) -> None:
+    from sklearn.feature_extraction.text import CountVectorizer
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.svm import SVC
+
+    assert isinstance(vectorizer, CountVectorizer)
+    assert isinstance(scaler, StandardScaler)
+    assert isinstance(svc, SVC)
+    assert isinstance(loaded, Pipeline)
+
+    expected_ngrams = (metadata.ngram_min, metadata.ngram_max)
+    if vectorizer.analyzer != "char":
+        raise ValueError(
+            f"Pipeline CountVectorizer must use analyzer='char', got {vectorizer.analyzer!r}."
+        )
+    if tuple(vectorizer.ngram_range) != expected_ngrams:
+        raise ValueError(
+            f"Pipeline CountVectorizer ngram_range {tuple(vectorizer.ngram_range)} does not "
+            f"match metadata {expected_ngrams}."
+        )
+    if vectorizer.lowercase:
+        raise ValueError("Pipeline CountVectorizer must use lowercase=False for DNA k-mers.")
+    if svc.kernel not in {"linear", "rbf", "poly", "sigmoid"}:
+        raise ValueError(f"Unsupported SVC kernel '{svc.kernel}'.")
+
+    vocab_size = len(getattr(vectorizer, "vocabulary_", {}))
+    if vocab_size < 1:
+        raise ValueError("Pipeline CountVectorizer has an empty vocabulary.")
+    if getattr(scaler, "n_features_in_", None) != vocab_size:
+        raise ValueError(
+            f"StandardScaler n_features_in_ ({getattr(scaler, 'n_features_in_', None)}) "
+            f"does not match vocabulary size ({vocab_size})."
+        )
+    if getattr(svc, "n_features_in_", None) != vocab_size:
+        raise ValueError(
+            f"SVC n_features_in_ ({getattr(svc, 'n_features_in_', None)}) "
+            f"does not match vocabulary size ({vocab_size})."
+        )
+
+    classes = np.asarray(svc.classes_)
+    if classes.ndim != 1 or classes.shape[0] != 2 or classes.tolist() != [0, 1]:
+        raise ValueError(
+            f"Loaded splice-site SVC must be binary with classes [0, 1], got {classes.tolist()}."
+        )
+
+    probe_len = max(metadata.exon_window + metadata.intron_window, metadata.ngram_max)
+    probe_seq = ("A" * metadata.exon_window + metadata.dimer + "A" * probe_len)[:probe_len]
+    scores = np.asarray(loaded.decision_function([probe_seq]), dtype=float)
+    labels = np.asarray(loaded.predict([probe_seq]))
+    if scores.ndim != 1 or scores.shape != (1,) or not bool(np.isfinite(scores[0])):
+        raise ValueError(
+            f"Loaded splice-site Pipeline decision_function returned invalid score shape "
+            f"{scores.shape} (expected scalar shape (1,))."
+        )
+    if labels.ndim != 1 or labels.shape != (1,) or int(labels[0]) not in {0, 1}:
+        raise ValueError(
+            f"Loaded splice-site Pipeline predict returned invalid labels {labels.tolist()}."
+        )
+
+
+def _validate_loaded_pipeline(
+    loaded: object,
+    metadata: SpliceSiteModelMetadata,
+) -> _SequenceModel:
+    """Verify a deserialized skops object is a fitted, binary, metadata-compatible Pipeline."""
     from sklearn.exceptions import NotFittedError
     from sklearn.feature_extraction.text import CountVectorizer
     from sklearn.pipeline import Pipeline
@@ -229,6 +321,13 @@ def _validate_loaded_pipeline(loaded: object) -> _SequenceModel:
     except NotFittedError as exc:
         raise ValueError("Loaded skops Pipeline is not fitted.") from exc
 
+    _validate_pipeline_semantics(
+        loaded.steps[0][1],
+        loaded.steps[1][1],
+        loaded.steps[2][1],
+        loaded,
+        metadata,
+    )
     return cast(_SequenceModel, loaded)
 
 
@@ -316,7 +415,6 @@ class SpliceSiteSvmModel:
             ]
         )
         raw_pipeline.fit(sequences, labels)
-        pipeline = _validate_loaded_pipeline(raw_pipeline)
         metadata = SpliceSiteModelMetadata(
             site_type=site_type,
             dimer=dimer.upper(),
@@ -327,6 +425,7 @@ class SpliceSiteSvmModel:
             ngram_max=ngram_max,
             sklearn_version=sklearn_version,
         )
+        pipeline = _validate_loaded_pipeline(raw_pipeline, metadata)
         return cls(pipeline=pipeline, metadata=metadata)
 
     def predict_labels(self, sequences: list[str]) -> npt.NDArray[np.int64]:
@@ -423,8 +522,9 @@ class SpliceSiteSvmModel:
                 f"Refusing to load skops artifact '{artifact_path}' containing "
                 f"untrusted types outside allowlist: {disallowed_types}"
             )
+        _validate_runtime_compatibility(metadata)
         loaded_obj = skops_io.load(str(artifact_path), trusted=sorted(untrusted_types))
-        pipeline = _validate_loaded_pipeline(loaded_obj)
+        pipeline = _validate_loaded_pipeline(loaded_obj, metadata)
         return cls(pipeline=pipeline, metadata=metadata)
 
     @classmethod

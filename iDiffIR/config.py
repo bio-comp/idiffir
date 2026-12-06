@@ -92,7 +92,7 @@ class IDiffIRRunConfig(BaseModel):
     mult_test: MultipleTestMethod = MultipleTestMethod.QV
     event: EventType = EventType.IR
     verbose: bool = False
-    reference_assembly: str = Field(default="unspecified", min_length=1)
+    reference_assembly: str = Field(default="unknown", min_length=1)
     write_artifacts: bool = True
     export_genomespy_specs: bool = False
 

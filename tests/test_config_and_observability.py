@@ -167,6 +167,7 @@ def test_observability_blocks_both_logfire_and_otel_otlp_export(
         assert settings.service_name == "idiffir-test"
 
         guarded = configure_observability(settings, local=True)
+        assert guarded is not None
         assert guarded.config.send_to_logfire is False
         assert "OTLPSpanExporter" not in _extract_exporter_class_names(guarded)
         emit_event("no_export_probe", logger=guarded, item=1)
