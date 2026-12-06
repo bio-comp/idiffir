@@ -524,6 +524,7 @@ def test_r2_f05_artifact_integrity_containment_and_safe_filenames(tmp_path: Path
     # 5. Out-of-range locus (reference contig shorter than exon_end) rejected
     m_oob = json.loads(json.dumps(orig_manifest))
     m_oob["reference"]["contigs"]["chr1"] = 250
+    m_oob["reference"]["contig_metadata"]["chr1"]["length"] = 250
     p_oob = artifact_dir / "m_oob.json"
     p_oob.write_text(json.dumps(m_oob), encoding="utf-8")
     with pytest.raises(ValueError, match="exceeds reference contig"):
@@ -546,7 +547,12 @@ def test_r2_f05_artifact_integrity_containment_and_safe_filenames(tmp_path: Path
 
     # 7. Undeclared sample_id foreign key in coverage rejected
     bad_cov_file = artifact_dir / "bad_cov.parquet"
-    bad_cov = orig_cov.with_columns(pl.lit("ghost_sample").alias("sample_id"))
+    bad_cov = orig_cov.with_columns(
+        pl.when(pl.col("sample_id") == "factor1_rep1")
+        .then(pl.lit("ghost_sample"))
+        .otherwise(pl.col("sample_id"))
+        .alias("sample_id")
+    )
     bad_cov.write_parquet(bad_cov_file)
     m_fk = json.loads(json.dumps(orig_manifest))
     m_fk["coverage_table"] = {
