@@ -126,16 +126,21 @@ def _exon_track(
     }
 
 
-def _events_track(events_df: pl.DataFrame, *, gene_id: str) -> dict[str, object]:
+def _events_track(
+    events_df: pl.DataFrame,
+    *,
+    gene_id: str,
+    qualified_significance_available: bool,
+) -> dict[str, object]:
     event_records: list[dict[str, object]] = []
     for row in events_df.to_dicts():
         g_start, g_end = to_genomespy_interval(int(row["event_start"]), int(row["event_end"]))
         status = str(row["status"])
-        significant = bool(row["significant"])
+        hist_crossed = bool(row["historical_threshold_crossed"])
         category = (
-            "significant"
-            if significant
-            else ("tested_not_significant" if status == "tested" else status)
+            "historical_threshold_crossed_unqualified"
+            if hist_crossed
+            else ("historical_below_threshold_unqualified" if status == "tested" else status)
         )
         event_records.append(
             {
@@ -149,7 +154,13 @@ def _events_track(events_df: pl.DataFrame, *, gene_id: str) -> dict[str, object]
                 "status": status,
                 "status_reason": str(row["status_reason"]),
                 "category": category,
-                "significant": significant,
+                "historical_threshold_crossed": hist_crossed,
+                "inference_qualification": str(row["inference_qualification"]),
+                "scientifically_qualified_significant": row["scientifically_qualified_significant"],
+                "qualified_significance_available": qualified_significance_available,
+                "historical_statistic": row["statistic"],
+                "historical_nominal_p_value": row["p_value"],
+                "historical_adjusted_value": row["adj_p_value"],
                 "p_value": row["p_value"],
                 "adj_p_value": row["adj_p_value"],
                 "log2_fold_change": row["log2_fold_change"],
@@ -159,7 +170,10 @@ def _events_track(events_df: pl.DataFrame, *, gene_id: str) -> dict[str, object]
 
     return {
         "name": f"{gene_id}_events",
-        "title": {"text": "Candidate Events (Selection Identity)", "orient": "left"},
+        "title": {
+            "text": "Candidate Events (Historical Exploratory — Unqualified)",
+            "orient": "left",
+        },
         "height": 36,
         "data": {"values": event_records},
         "mark": {"type": "rect", "minWidth": 3, "stroke": "#111827", "strokeWidth": 0.75},
@@ -171,8 +185,8 @@ def _events_track(events_df: pl.DataFrame, *, gene_id: str) -> dict[str, object]
                 "type": "nominal",
                 "scale": {
                     "domain": [
-                        "significant",
-                        "tested_not_significant",
+                        "historical_threshold_crossed_unqualified",
+                        "historical_below_threshold_unqualified",
                         "untested",
                         "unassessable",
                     ],
@@ -308,7 +322,11 @@ def build_locus_genomespy_spec_from_bundle(
     ]
 
     assembly_name = manifest.reference.assembly
+    qual_status = "available" if manifest.qualified_significance_available else "unavailable"
     limitation_note = (
+        f"inference_mode={manifest.inference_mode.value} | "
+        f"qualification={manifest.inference_qualification.value} | "
+        f"qualified_significance={qual_status} | "
         f"historical_limitations={len(manifest.estimator_limitations)}"
         f"(mult_test={manifest.parameters.mult_test};qv_unqualified)"
     )
@@ -333,7 +351,11 @@ def build_locus_genomespy_spec_from_bundle(
             view_start=view_start,
             view_end=view_end,
         ),
-        _events_track(events_df, gene_id=gene_id),
+        _events_track(
+            events_df,
+            gene_id=gene_id,
+            qualified_significance_available=manifest.qualified_significance_available,
+        ),
         *_coverage_tracks(coverage_df, manifest),
         _junctions_track(junctions_df, gene_id=gene_id),
     ]

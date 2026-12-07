@@ -522,6 +522,50 @@ def _adjust_pvalues(pvals: Sequence[float], mult_test: str) -> list[float]:
     raise ValueError(f"Unsupported multiple testing adjustment method: '{mult_test}'")
 
 
+class DegenerateNullInferenceError(ValueError):
+    """Raised when zero-variance population statistics make historical Z-scores undefined.
+
+    Preserves structured diagnostic metadata without fabricating a nominal
+    p-value or a biological negative.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        label: str,
+        tested_events: int,
+        pseudocount: int,
+        observed_statistic: float,
+        mean: float,
+        std: float,
+        reason: str = "degenerate_zero_variance_null",
+    ) -> None:
+        super().__init__(message)
+        self.label = label
+        self.tested_events = tested_events
+        self.pseudocount = pseudocount
+        self.observed_statistic = observed_statistic
+        self.mean = mean
+        self.std = std
+        self.reason = reason
+
+
+def _mark_degenerate_null_events(
+    tested_flags: list[list[bool]],
+    event_reasons: list[list[str]] | None,
+) -> None:
+    if event_reasons is None:
+        return
+    for g_idx, flags in enumerate(tested_flags):
+        for e_idx, is_tested in enumerate(flags):
+            if not is_tested:
+                continue
+            if e_idx < len(event_reasons[g_idx]):
+                event_reasons[g_idx][e_idx] = "degenerate_zero_variance_null"
+            flags[e_idx] = False
+
+
 def _score_population_for_pseudocount(
     tested_flags: list[list[bool]],
     stat_matrix: list[list[list[float] | None]],
@@ -533,6 +577,7 @@ def _score_population_for_pseudocount(
     pseudocount: int,
     mult_test: str,
     label: str,
+    event_reasons: list[list[str]] | None = None,
 ) -> None:
     values = [
         float(stat_vec[aidx])
@@ -545,9 +590,16 @@ def _score_population_for_pseudocount(
     mu = float(numpy.mean(values))
     sigma = float(numpy.std(values))
     if sigma == 0.0:
-        raise ValueError(
+        _mark_degenerate_null_events(tested_flags, event_reasons)
+        raise DegenerateNullInferenceError(
             f"Cannot compute Z-scores for zero-variance {label} statistic population "
-            f"(tested_events={len(values)}, pseudocount={pseudocount})."
+            f"(tested_events={len(values)}, pseudocount={pseudocount}).",
+            label=label,
+            tested_events=len(values),
+            pseudocount=pseudocount,
+            observed_statistic=values[0],
+            mean=mu,
+            std=sigma,
         )
 
     pvals: list[float] = []
@@ -578,17 +630,24 @@ def testIR(geneRecords: Sequence[IntronModel], aVals: Sequence[int], nspace: Sta
     """Hypothesis testing using Z-scores of the modified log-fold-change IR statistic."""
     tested_genes = [gene for gene in geneRecords if gene.IRGTested]
     for aidx, pseudocount in enumerate(aVals):
-        _score_population_for_pseudocount(
-            [g.IRTested for g in tested_genes],
-            [g.IRstat for g in tested_genes],
-            [g.IRZ for g in tested_genes],
-            [g.IRPvals for g in tested_genes],
-            [g.IRQvals for g in tested_genes],
-            aidx=aidx,
-            pseudocount=pseudocount,
-            mult_test=nspace.multTest,
-            label="IR",
-        )
+        try:
+            _score_population_for_pseudocount(
+                [g.IRTested for g in tested_genes],
+                [g.IRstat for g in tested_genes],
+                [g.IRZ for g in tested_genes],
+                [g.IRPvals for g in tested_genes],
+                [g.IRQvals for g in tested_genes],
+                aidx=aidx,
+                pseudocount=pseudocount,
+                mult_test=nspace.multTest,
+                label="IR",
+                event_reasons=[g.ir_event_status_reasons for g in tested_genes],
+            )
+        except DegenerateNullInferenceError:
+            for gene in tested_genes:
+                gene.IRGTested = False
+                gene.ir_gene_status_reason = "degenerate_zero_variance_null"
+            raise
 
 
 def computeIRStatistics(
@@ -657,17 +716,24 @@ def testSE(geneRecords: Sequence[ExonModel], aVals: Sequence[int], nspace: StatN
     """Hypothesis testing using Z-scores of the modified log-fold-change SE statistic."""
     tested_genes = [gene for gene in geneRecords if gene.SEGTested]
     for aidx, pseudocount in enumerate(aVals):
-        _score_population_for_pseudocount(
-            [g.SETested for g in tested_genes],
-            [g.SEstat for g in tested_genes],
-            [g.SEZ for g in tested_genes],
-            [g.SEPvals for g in tested_genes],
-            [g.SEQvals for g in tested_genes],
-            aidx=aidx,
-            pseudocount=pseudocount,
-            mult_test=nspace.multTest,
-            label="SE",
-        )
+        try:
+            _score_population_for_pseudocount(
+                [g.SETested for g in tested_genes],
+                [g.SEstat for g in tested_genes],
+                [g.SEZ for g in tested_genes],
+                [g.SEPvals for g in tested_genes],
+                [g.SEQvals for g in tested_genes],
+                aidx=aidx,
+                pseudocount=pseudocount,
+                mult_test=nspace.multTest,
+                label="SE",
+                event_reasons=[g.se_event_status_reasons for g in tested_genes],
+            )
+        except DegenerateNullInferenceError:
+            for gene in tested_genes:
+                gene.SEGTested = False
+                gene.se_gene_status_reason = "degenerate_zero_variance_null"
+            raise
 
 
 def computeSEStatistics(

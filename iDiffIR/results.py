@@ -47,15 +47,22 @@ from iDiffIR.annotation import (
     safe_write_text as safe_write_text,
 )
 from iDiffIR.BamfileIO import BamPreflightSummary, getDepthsFromBamfiles
-from iDiffIR.config import EventType, IDiffIRRunConfig
+from iDiffIR.config import EventType, IDiffIRRunConfig, InferenceMode
 from iDiffIR.IntronModel import ExonModel, IntronModel
 
 ARTIFACT_SCHEMA_VERSION: Literal["1.0.0"] = "1.0.0"
 ESTIMATOR_VERSION: str = "historical_v0.4"
 ESTIMATOR_LIMITATIONS: tuple[str, ...] = (
-    "Historical q-value estimator (iDiffIR.multi_test.qvalues) is preserved for parity only "
-    "and remains scientifically unqualified: finite positive p-values can yield pi0=0 and "
-    "all-zero q-values. Separate scientific adjudication is required before qualified inference.",
+    "SCI-01 (qv_pi0_zero): Historical QV spline estimator (iDiffIR.multi_test.qvalues) can "
+    "produce pi0=0 and adj_p_value=0.0 from finite positive p-values; preserved for parity only.",
+    "SCI-02 (replicate_variance_ignored): Historical IR/SE statistic averages replicate depths "
+    "before scoring and does not model replicate-level dispersion.",
+    "SCI-03 (empirical_population_zscore): Historical Z-scores standardize the observed statistic "
+    "vector itself rather than a calibrated null distribution (affine-invariant p-values).",
+    "SCI-04 (degenerate_null_variance): Zero-variance statistic populations yield undefined "
+    "inference (degenerate_zero_variance_null) with no fabricated p-value or biological negative.",
+    "SCI-05 (min_across_pseudocounts_multiplicity): Separate multiple-testing adjustment per "
+    "pseudocount followed by minimum selection across krange lacks overall error control.",
 )
 
 _UNASSESSABLE_REASONS: frozenset[str] = frozenset(
@@ -66,6 +73,7 @@ _UNASSESSABLE_REASONS: frozenset[str] = frozenset(
         "zero_condition_expression",
         "invalid_flanking_span",
         "empty_se_span",
+        "degenerate_zero_variance_null",
         "not_run",
     }
 )
@@ -80,6 +88,15 @@ class EventStatus(StrEnum):
     TESTED = "tested"
     UNTESTED = "untested"
     UNASSESSABLE = "unassessable"
+
+
+class InferenceQualificationState(StrEnum):
+    """Machine-readable scientific qualification state of differential splicing inference."""
+
+    UNQUALIFIED_HISTORICAL_EXPLORATORY = "unqualified_historical_exploratory"
+    UNDEFINED_DEGENERATE_NULL = "undefined_degenerate_null"
+    UNASSESSABLE = "unassessable"
+    SCIENTIFICALLY_QUALIFIED = "scientifically_qualified"
 
 
 def _validate_hex_sha256(value: str, *, field_name: str) -> str:
@@ -257,6 +274,8 @@ class PopulationSummary(BaseModel):
     untested: int = Field(ge=0)
     unassessable: int = Field(ge=0)
     significant: int = Field(ge=0)
+    historical_threshold_crossed: int | None = Field(default=None, ge=0)
+    scientifically_qualified_significant: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _validate_counts(self) -> PopulationSummary:
@@ -269,6 +288,20 @@ class PopulationSummary(BaseModel):
         if self.significant > self.tested:
             raise ValueError(
                 f"Population significant ({self.significant}) cannot exceed tested ({self.tested})."
+            )
+        if (
+            self.historical_threshold_crossed is not None
+            and self.historical_threshold_crossed != self.significant
+        ):
+            raise ValueError(
+                f"Population historical_threshold_crossed ({self.historical_threshold_crossed}) "
+                f"must equal legacy significant ({self.significant})."
+            )
+        if self.scientifically_qualified_significant > self.tested:
+            raise ValueError(
+                "Population scientifically_qualified_significant "
+                f"({self.scientifically_qualified_significant}) cannot exceed "
+                f"tested ({self.tested})."
             )
         return self
 
@@ -303,6 +336,11 @@ class ResultArtifactManifest(BaseModel):
 
     schema_version: Literal["1.0.0"] = ARTIFACT_SCHEMA_VERSION
     estimator_version: str = ESTIMATOR_VERSION
+    inference_mode: InferenceMode = InferenceMode.HISTORICAL_EXPLORATORY
+    inference_qualification: InferenceQualificationState = (
+        InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
+    )
+    qualified_significance_available: Literal[False] = False
     estimator_limitations: tuple[str, ...] = ESTIMATOR_LIMITATIONS
     idiffir_version: str
     python_version: str
@@ -351,6 +389,22 @@ class ResultArtifactManifest(BaseModel):
             raise ValueError(
                 f"Manifest event_type '{self.event_type.value}' conflicts with "
                 f"parameters.event '{self.parameters.event.value}'."
+            )
+        if (
+            not self.qualified_significance_available
+            and self.inference_qualification == InferenceQualificationState.SCIENTIFICALLY_QUALIFIED
+        ):
+            raise ValueError(
+                "Manifest cannot declare inference_qualification='scientifically_qualified' "
+                "when qualified_significance_available is False."
+            )
+        if (
+            not self.qualified_significance_available
+            and self.population.scientifically_qualified_significant != 0
+        ):
+            raise ValueError(
+                "Manifest cannot report nonzero scientifically_qualified_significant "
+                "when qualified_significance_available is False."
             )
         return self
 
@@ -711,6 +765,15 @@ def _build_ir_event_rows(
                 fc_val = gene.IRfc[idx]
                 exp_val = gene.IRexp[idx]
                 significant = adj_p_val < fdr_level
+                qualification = InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
+            elif reason == "degenerate_zero_variance_null":
+                stat_vec = gene.IRstat[idx] if idx < len(gene.IRstat) else None
+                stat_val = float(stat_vec[0]) if stat_vec else None
+                fc_val = gene.IRfc[idx] if idx < len(gene.IRfc) else None
+                exp_val = gene.IRexp[idx] if idx < len(gene.IRexp) else None
+                qualification = InferenceQualificationState.UNDEFINED_DEGENERATE_NULL
+            else:
+                qualification = InferenceQualificationState.UNASSESSABLE
 
             arat1 = gene.IRArat1[idx] if idx < len(gene.IRArat1) else None
             arat2 = gene.IRArat2[idx] if idx < len(gene.IRArat2) else None
@@ -750,6 +813,9 @@ def _build_ir_event_rows(
                     "gene_norm_f1": float(gene.f1Norm),
                     "gene_norm_f2": float(gene.f2Norm),
                     "significant": significant,
+                    "historical_threshold_crossed": significant,
+                    "inference_qualification": qualification.value,
+                    "scientifically_qualified_significant": None,
                 }
             )
     return rows
@@ -763,9 +829,18 @@ def _build_se_event_rows(
     rows: list[dict[str, object]] = []
     for gene in gene_records:
         offset = gene.minpos
-        for idx, (left_rel, skipped_rel, right_rel) in enumerate(gene.flavorDict.get("SE", [])):
+        se_events = gene.flavorDict.get("SE", [])
+        span_counts: dict[tuple[int, int], int] = {}
+        for _l, skipped_rel, _r in se_events:
+            span = (skipped_rel[0] + offset, skipped_rel[1] + offset)
+            span_counts[span] = span_counts.get(span, 0) + 1
+        for idx, (left_rel, skipped_rel, right_rel) in enumerate(se_events):
             event_start = skipped_rel[0] + offset
             event_end = skipped_rel[1] + offset
+            up_start = left_rel[0] + offset
+            up_end = left_rel[1] + offset
+            dn_start = right_rel[0] + offset
+            dn_end = right_rel[1] + offset
             is_tested = bool(gene.SEGTested and idx < len(gene.SETested) and gene.SETested[idx])
             reason = (
                 gene.se_event_status_reasons[idx]
@@ -794,10 +869,24 @@ def _build_se_event_rows(
                 fc_val = gene.SEfc[idx]
                 exp_val = gene.SEexp[idx]
                 significant = adj_p_val < fdr_level
+                qualification = InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
+            elif reason == "degenerate_zero_variance_null":
+                stat_vec = gene.SEstat[idx] if idx < len(gene.SEstat) else None
+                stat_val = float(stat_vec[0]) if stat_vec else None
+                fc_val = gene.SEfc[idx] if idx < len(gene.SEfc) else None
+                exp_val = gene.SEexp[idx] if idx < len(gene.SEexp) else None
+                qualification = InferenceQualificationState.UNDEFINED_DEGENERATE_NULL
+            else:
+                qualification = InferenceQualificationState.UNASSESSABLE
 
+            event_id = (
+                f"{gene.gid}:SE:{event_start}-{event_end}:{up_start}-{up_end}:{dn_start}-{dn_end}"
+                if span_counts[(event_start, event_end)] > 1
+                else f"{gene.gid}:SE:{event_start}-{event_end}"
+            )
             rows.append(
                 {
-                    "event_id": f"{gene.gid}:SE:{event_start}-{event_end}",
+                    "event_id": event_id,
                     "gene_id": gene.gid,
                     "chrom": gene.chrom,
                     "strand": gene.strand,
@@ -827,6 +916,9 @@ def _build_se_event_rows(
                     "gene_norm_f1": float(gene.f1Norm),
                     "gene_norm_f2": float(gene.f2Norm),
                     "significant": significant,
+                    "historical_threshold_crossed": significant,
+                    "inference_qualification": qualification.value,
+                    "scientifically_qualified_significant": None,
                 }
             )
     return rows
@@ -984,6 +1076,9 @@ _EVENTS_SCHEMA: dict[str, pl.DataType] = {
     "gene_norm_f1": pl.Float64(),
     "gene_norm_f2": pl.Float64(),
     "significant": pl.Boolean(),
+    "historical_threshold_crossed": pl.Boolean(),
+    "inference_qualification": pl.String(),
+    "scientifically_qualified_significant": pl.Boolean(),
 }
 
 _EVENTS_REQUIRED_NON_NULL: tuple[str, ...] = (
@@ -998,6 +1093,8 @@ _EVENTS_REQUIRED_NON_NULL: tuple[str, ...] = (
     "status",
     "status_reason",
     "significant",
+    "historical_threshold_crossed",
+    "inference_qualification",
 )
 
 _EVENTS_FLOAT_COLUMNS: tuple[str, ...] = (
@@ -1131,17 +1228,46 @@ def _snapshot_existing_bundle(artifact_dir: Path, backup_dir: Path) -> set[str]:
     return backed_up
 
 
-def _commit_staged_bundle(artifact_dir: Path, stage_dir: Path) -> None:
-    """Publish staged bundle files into ``artifact_dir`` with rollback on ordinary write failure.
+class BundleRecoveryError(RuntimeError):
+    """Raised when bundle commit fails AND rollback cannot restore all prior artifacts.
 
-    Each individual file replacement uses POSIX ``os.replace``. Multi-file
-    consistency across ordinary validation and write failures is enforced by
-    staging and validating all five files before modifying ``artifact_dir`` and
-    restoring snapshotted prior members if any replacement fails mid-commit.
+    Preserves ``retained_backup_dir`` (and ``retained_stage_dir`` when available)
+    on disk so recovery material is never deleted during an incomplete rollback.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        artifact_dir: Path,
+        retained_backup_dir: Path,
+        retained_stage_dir: Path | None,
+        unrestored_files: tuple[str, ...],
+        rollback_errors: Mapping[str, str],
+        original_error: BaseException,
+    ) -> None:
+        super().__init__(message)
+        self.artifact_dir = artifact_dir
+        self.retained_backup_dir = retained_backup_dir
+        self.retained_stage_dir = retained_stage_dir
+        self.unrestored_files = unrestored_files
+        self.rollback_errors = dict(rollback_errors)
+        self.original_error = original_error
+
+
+def _commit_staged_bundle(artifact_dir: Path, stage_dir: Path) -> None:
+    """Publish staged bundle files into ``artifact_dir`` with failure-preserving rollback.
+
+    Each individual file replacement uses POSIX ``os.replace``. Ordinary commit
+    failures roll back every already-replaced member from ``backup_dir`` and
+    clean up temporary directories. If rollback itself fails on any member, all
+    remaining files are still attempted, ``backup_dir`` is retained intact on
+    disk, and :class:`BundleRecoveryError` is raised with the retained location.
     """
     backup_dir = Path(tempfile.mkdtemp(prefix=".bundle_backup_", dir=artifact_dir))
     backed_up: set[str] = set()
     committed: list[str] = []
+    preserve_backup = False
     try:
         backed_up = _snapshot_existing_bundle(artifact_dir, backup_dir)
         for name in _BUNDLE_FILENAMES:
@@ -1150,16 +1276,36 @@ def _commit_staged_bundle(artifact_dir: Path, stage_dir: Path) -> None:
                 raise ValueError(f"Refusing to overwrite symlink destination: '{dest}'.")
             os.replace(stage_dir / name, dest)
             committed.append(name)
-    except BaseException:
+    except BaseException as commit_exc:
+        unrestored: list[str] = []
+        rollback_errors: dict[str, str] = {}
         for name in reversed(committed):
             dest = artifact_dir / name
-            if name in backed_up:
-                os.replace(backup_dir / name, dest)
-            else:
-                dest.unlink(missing_ok=True)
+            try:
+                if name in backed_up:
+                    os.replace(backup_dir / name, dest)
+                else:
+                    dest.unlink(missing_ok=True)
+            except BaseException as rb_exc:
+                unrestored.append(name)
+                rollback_errors[name] = f"{type(rb_exc).__name__}: {rb_exc}"
+        if unrestored:
+            preserve_backup = True
+            raise BundleRecoveryError(
+                f"Bundle publication failed ({type(commit_exc).__name__}: {commit_exc}) and "
+                f"rollback failed for {unrestored}. Recovery backup retained at '{backup_dir}' "
+                f"(staged artifacts at '{stage_dir}').",
+                artifact_dir=artifact_dir,
+                retained_backup_dir=backup_dir,
+                retained_stage_dir=stage_dir,
+                unrestored_files=tuple(unrestored),
+                rollback_errors=rollback_errors,
+                original_error=commit_exc,
+            ) from commit_exc
         raise
     finally:
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        if not preserve_backup:
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def write_result_artifacts(
@@ -1215,6 +1361,7 @@ def write_result_artifacts(
     )
 
     stage_dir = Path(tempfile.mkdtemp(prefix=".bundle_stage_", dir=artifact_dir))
+    preserve_stage = False
     try:
         events_ref = _write_parquet_table(
             events_df, stage_dir / "events.parquet", artifact_dir=stage_dir
@@ -1229,7 +1376,20 @@ def write_result_artifacts(
             jct_df, stage_dir / "junctions.parquet", artifact_dir=stage_dir
         )
 
+        manifest_qual = (
+            InferenceQualificationState.UNDEFINED_DEGENERATE_NULL
+            if event_rows
+            and all(
+                row["inference_qualification"]
+                == InferenceQualificationState.UNDEFINED_DEGENERATE_NULL.value
+                for row in event_rows
+            )
+            else InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
+        )
         manifest = ResultArtifactManifest(
+            inference_mode=config.inference_mode,
+            inference_qualification=manifest_qual,
+            qualified_significance_available=False,
             idiffir_version=iDiffIR.__version__,
             python_version=platform.python_version(),
             created_at_utc=datetime.now(UTC).isoformat(),
@@ -1265,6 +1425,8 @@ def write_result_artifacts(
                 untested=untested_count,
                 unassessable=unassessable_count,
                 significant=sig_count,
+                historical_threshold_crossed=sig_count,
+                scientifically_qualified_significant=0,
             ),
             events_table=events_ref,
             exons_table=exons_ref,
@@ -1277,9 +1439,14 @@ def write_result_artifacts(
             manifest.model_dump_json(indent=2) + "\n",
             base_dir=stage_dir,
         )
-        _commit_staged_bundle(artifact_dir, stage_dir)
+        try:
+            _commit_staged_bundle(artifact_dir, stage_dir)
+        except BundleRecoveryError:
+            preserve_stage = True
+            raise
     finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        if not preserve_stage:
+            shutil.rmtree(stage_dir, ignore_errors=True)
     return artifact_dir / "manifest.json"
 
 
@@ -1550,7 +1717,16 @@ def _validate_exons_and_events(
                 f"Event '{ev_s}' has event_type '{et_s}', expected '{expected_etype}'."
             )
         expected_id = f"{g_s}:{et_s}:{ev_start_i}-{ev_end_i}"
-        if ev_s != expected_id:
+        valid_ids = {expected_id}
+        if (
+            et_s == EventType.SE.value
+            and up_s is not None
+            and up_e is not None
+            and dn_s is not None
+            and dn_e is not None
+        ):
+            valid_ids.add(f"{expected_id}:{int(up_s)}-{int(up_e)}:{int(dn_s)}-{int(dn_e)}")
+        if ev_s not in valid_ids:
             raise ValueError(
                 f"Event identity '{ev_s}' disagrees with declared "
                 f"(gene_id='{g_s}', event_type='{et_s}', interval={ev_start_i}-{ev_end_i}); "
@@ -1595,17 +1771,63 @@ def _validate_exons_and_events(
     return gene_chrom_map
 
 
+def _validate_event_qualification_row(
+    *,
+    manifest: ResultArtifactManifest,
+    ev_id: str,
+    status_s: str,
+    reason_s: str,
+    qual_s: str,
+    qual_sig: object,
+    valid_quals: set[str],
+) -> None:
+    if qual_s not in valid_quals:
+        raise ValueError(f"Invalid inference_qualification '{qual_s}' for event '{ev_id}'.")
+    if not manifest.qualified_significance_available:
+        if qual_sig is not None:
+            raise ValueError(
+                f"Event '{ev_id}' declares scientifically_qualified_significant={qual_sig!r} "
+                "while qualified_significance_available is False (must be null)."
+            )
+        if qual_s == InferenceQualificationState.SCIENTIFICALLY_QUALIFIED.value:
+            raise ValueError(
+                f"Event '{ev_id}' cannot claim 'scientifically_qualified' "
+                "while qualified_significance_available is False."
+            )
+    if (
+        status_s == EventStatus.TESTED.value
+        and qual_s != InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY.value
+    ):
+        raise ValueError(
+            f"Tested historical event '{ev_id}' has unexpected qualification '{qual_s}'."
+        )
+    if (
+        status_s == EventStatus.UNASSESSABLE.value
+        and reason_s == "degenerate_zero_variance_null"
+        and qual_s != InferenceQualificationState.UNDEFINED_DEGENERATE_NULL.value
+    ):
+        raise ValueError(
+            f"Degenerate-null event '{ev_id}' must declare "
+            "inference_qualification='undefined_degenerate_null'."
+        )
+
+
 def _validate_population_consistency(
     manifest: ResultArtifactManifest,
     events_df: pl.DataFrame,
 ) -> None:
     valid_statuses = {status.value for status in EventStatus}
+    valid_quals = {state.value for state in InferenceQualificationState}
     tested = untested = unassessable = significant = 0
     fdr_level = manifest.parameters.fdrlevel
     cols = [
         "event_id",
         "status",
+        "status_reason",
         "significant",
+        "historical_threshold_crossed",
+        "inference_qualification",
+        "scientifically_qualified_significant",
         "p_value",
         "adj_p_value",
         "z_score",
@@ -1614,10 +1836,33 @@ def _validate_population_consistency(
         "best_pseudocount_a",
     ]
     for row in events_df.select(cols).iter_rows():
-        ev_id, status_raw, sig_val, p_val, adj_val, z_val, fc_val, exp_val, best_a = row
-        status_s = str(status_raw)
+        (
+            ev_id,
+            status_raw,
+            reason_raw,
+            sig_val,
+            hist_crossed,
+            qual_raw,
+            qual_sig,
+            p_val,
+            adj_val,
+            z_val,
+            fc_val,
+            exp_val,
+            best_a,
+        ) = row
+        status_s, reason_s, qual_s = str(status_raw), str(reason_raw), str(qual_raw)
         if status_s not in valid_statuses:
             raise ValueError(f"Invalid event status '{status_s}' in events table.")
+        _validate_event_qualification_row(
+            manifest=manifest,
+            ev_id=str(ev_id),
+            status_s=status_s,
+            reason_s=reason_s,
+            qual_s=qual_s,
+            qual_sig=qual_sig,
+            valid_quals=valid_quals,
+        )
         if status_s == EventStatus.TESTED.value:
             tested += 1
             if any(v is None for v in (p_val, adj_val, z_val, fc_val, exp_val, best_a)):
@@ -1630,17 +1875,21 @@ def _validate_population_consistency(
                     f"Tested event '{ev_id}' significant={bool(sig_val)} contradicts "
                     f"adj_p_value={adj_val} < fdrlevel={fdr_level}."
                 )
+            if bool(hist_crossed) != bool(sig_val):
+                raise ValueError(
+                    f"Event '{ev_id}' historical_threshold_crossed={bool(hist_crossed)} disagrees "
+                    f"with significant={bool(sig_val)}."
+                )
         elif status_s == EventStatus.UNTESTED.value:
             untested += 1
-            if bool(sig_val):
+            if bool(sig_val) or bool(hist_crossed):
                 raise ValueError("Untested event row cannot be marked significant.")
         else:
             unassessable += 1
-            if bool(sig_val):
+            if bool(sig_val) or bool(hist_crossed):
                 raise ValueError("Unassessable event row cannot be marked significant.")
         if bool(sig_val):
             significant += 1
-
     pop = manifest.population
     observed = (events_df.height, tested, untested, unassessable, significant)
     declared = (pop.total_events, pop.tested, pop.untested, pop.unassessable, pop.significant)

@@ -36,6 +36,13 @@ class MultipleTestMethod(StrEnum):
     QV = "QV"
 
 
+class InferenceMode(StrEnum):
+    """Explicit separation of historical exploratory runs and historical reproduction."""
+
+    HISTORICAL_EXPLORATORY = "historical_exploratory"
+    HISTORICAL_REPRODUCTION = "historical_reproduction"
+
+
 DEFAULT_SCRUB_PATTERNS: tuple[str, ...] = (
     "token",
     "secret",
@@ -95,6 +102,7 @@ class IDiffIRRunConfig(BaseModel):
     reference_assembly: str = Field(default="unknown", min_length=1)
     write_artifacts: bool = True
     export_genomespy_specs: bool = False
+    inference_mode: InferenceMode = InferenceMode.HISTORICAL_EXPLORATORY
 
     @field_validator("coverage", "dexp_thresh", "fdrlevel", mode="before")
     @classmethod
@@ -179,4 +187,5 @@ class IDiffIRRunConfig(BaseModel):
             reference_assembly=self.reference_assembly,
             write_artifacts=self.write_artifacts,
             export_genomespy_specs=self.export_genomespy_specs,
+            inference_mode=self.inference_mode.value,
         )

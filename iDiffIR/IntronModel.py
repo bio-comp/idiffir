@@ -125,7 +125,11 @@ class ExonModel(IntronModel):
     SEQvals: list[list[float]] = field(default_factory=list)
 
 
-def decorateNodes(graph: GeneSpliceGraph) -> dict[str, list[SETriplet]]:
+def decorateNodes(
+    graph: GeneSpliceGraph,
+    *,
+    historical_flank_selection: bool = False,
+) -> dict[str, list[SETriplet]]:
     """Return relative-coordinate skipped-exon triplets ``{'SE': [...]}`` for ``graph``."""
     offset = graph.minpos
     triplets = [
@@ -134,7 +138,10 @@ def decorateNodes(graph: GeneSpliceGraph) -> dict[str, list[SETriplet]]:
             (skipped[0] - offset, skipped[1] - offset),
             (right[0] - offset, right[1] - offset),
         )
-        for left, skipped, right in graph.skipped_exon_triplets(min_exon_span=5)
+        for left, skipped, right in graph.skipped_exon_triplets(
+            min_exon_span=5,
+            historical_flank_selection=historical_flank_selection,
+        )
     ]
     return {"SE": triplets}
 
@@ -331,6 +338,7 @@ def procCluster(
     *,
     exonic: bool,
     cluster_file_handle: TextIO,
+    historical_se_flanks: bool = False,
 ) -> list[IntronModel]:
     """Build reduced models and overlap intervals for one cluster of overlapping genes."""
     models: list[IntronModel] = []
@@ -339,7 +347,10 @@ def procCluster(
         reduced_graph, irs, new_gene = makeReducedGraph(gene, graph)
         exons_i = makeReducedExonModel(gene, graph)
         if exonic:
-            flavor_dict = decorateNodes(graph)
+            flavor_dict = decorateNodes(
+                graph,
+                historical_flank_selection=historical_se_flanks,
+            )
             model: IntronModel = ExonModel(
                 gene=gene,
                 graph=reduced_graph,
@@ -372,6 +383,7 @@ def makeModels(
     verbose: bool = False,
     exonic: bool = False,
     procs: int = 1,
+    historical_se_flanks: bool = False,
 ) -> list[IntronModel]:
     """Build reduced intron or exon models for all genes in ``catalog``."""
     del verbose, procs
@@ -385,7 +397,14 @@ def makeModels(
 
     cluster_buffer = io.StringIO()
     for cluster, is_exonic in geneClusters(catalog, exonic=exonic):
-        models.extend(procCluster(cluster, exonic=is_exonic, cluster_file_handle=cluster_buffer))
+        models.extend(
+            procCluster(
+                cluster,
+                exonic=is_exonic,
+                cluster_file_handle=cluster_buffer,
+                historical_se_flanks=historical_se_flanks,
+            )
+        )
 
     if cluster_path is not None and out_base is not None:
         safe_write_text(cluster_path, cluster_buffer.getvalue(), base_dir=out_base)

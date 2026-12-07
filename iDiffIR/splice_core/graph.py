@@ -154,48 +154,83 @@ class GeneSpliceGraph:
         self,
         *,
         min_exon_span: int = 5,
+        historical_flank_selection: bool = False,
     ) -> tuple[tuple[Span, Span, Span], ...]:
-        """Return ``(left_exon, skipped_exon, right_exon)`` genomic coordinate triplets.
+        """Return coherent ``(left_exon, skipped_exon, right_exon)`` genomic triplets.
 
-        A node ``n`` is a skipped exon when it has a predecessor ``p`` and a
-        successor ``s`` that are also directly connected by a skipping edge
-        ``p -> s`` (matching SpliceGrapher's skipped-exon definition).
+        By default (``historical_flank_selection=False``), every returned triplet
+        corresponds to an actual supported inclusion/skipping topology in the
+        splice DAG: ``pred -> node``, ``node -> succ``, AND ``pred -> succ`` all
+        exist in ``self.graph``, with strict genomic ordering
+        ``left[1] < node[0] <= node[1] < right[0]``. Unrelated longer flanking
+        exons lacking a skipping edge are excluded, while distinct valid
+        alternative flanking contexts are preserved.
+
+        Setting ``historical_flank_selection=True`` reproduces the legacy
+        SpliceGrapher heuristic (longest predecessor and longest successor
+        selected independently) for explicit historical comparison only.
         """
         results: list[tuple[Span, Span, Span]] = []
+        seen: set[tuple[Span, Span, Span]] = set()
         for node in self.nodes():
             if node[1] - node[0] < min_exon_span:
                 continue
-            preds = list(self.graph.predecessors(node))
-            succs = list(self.graph.successors(node))
+            preds = [(int(n[0]), int(n[1])) for n in self.graph.predecessors(node)]
+            succs = [(int(n[0]), int(n[1])) for n in self.graph.successors(node)]
             if not preds or not succs:
                 continue
-            is_skipped = any(self.graph.has_edge(p, s) for p in preds for s in succs)
-            if not is_skipped:
+            supported_pairs = [(p, s) for p in preds for s in succs if self.graph.has_edge(p, s)]
+            if not supported_pairs:
                 continue
-            if self.strand == Strand.MINUS:
-                left_candidates = sorted(
-                    {(int(n[0]), int(n[1])) for n in succs},
-                    key=lambda item: (item[1] - item[0], -item[0]),
-                    reverse=True,
-                )
-                right_candidates = sorted(
-                    {(int(n[0]), int(n[1])) for n in preds},
-                    key=lambda item: (item[1] - item[0], -item[0]),
-                    reverse=True,
-                )
-            else:
-                left_candidates = sorted(
-                    {(int(n[0]), int(n[1])) for n in preds},
-                    key=lambda item: (item[1] - item[0], -item[0]),
-                    reverse=True,
-                )
-                right_candidates = sorted(
-                    {(int(n[0]), int(n[1])) for n in succs},
-                    key=lambda item: (item[1] - item[0], -item[0]),
-                    reverse=True,
-                )
-            results.append((left_candidates[0], node, right_candidates[0]))
-        results.sort(key=lambda triplet: triplet[1][0])
+
+            if historical_flank_selection:
+                if self.strand == Strand.MINUS:
+                    left_candidates = sorted(
+                        set(succs),
+                        key=lambda item: (item[1] - item[0], -item[0]),
+                        reverse=True,
+                    )
+                    right_candidates = sorted(
+                        set(preds),
+                        key=lambda item: (item[1] - item[0], -item[0]),
+                        reverse=True,
+                    )
+                else:
+                    left_candidates = sorted(
+                        set(preds),
+                        key=lambda item: (item[1] - item[0], -item[0]),
+                        reverse=True,
+                    )
+                    right_candidates = sorted(
+                        set(succs),
+                        key=lambda item: (item[1] - item[0], -item[0]),
+                        reverse=True,
+                    )
+                triplet = (left_candidates[0], node, right_candidates[0])
+                if triplet not in seen:
+                    seen.add(triplet)
+                    results.append(triplet)
+                continue
+
+            for pred, succ in supported_pairs:
+                left, right = (succ, pred) if self.strand == Strand.MINUS else (pred, succ)
+                if not (left[1] < node[0] and node[1] < right[0]):
+                    continue
+                triplet = (left, node, right)
+                if triplet not in seen:
+                    seen.add(triplet)
+                    results.append(triplet)
+
+        results.sort(
+            key=lambda triplet: (
+                triplet[1][0],
+                triplet[1][1],
+                triplet[0][0],
+                triplet[0][1],
+                triplet[2][0],
+                triplet[2][1],
+            )
+        )
         return tuple(results)
 
 

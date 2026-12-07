@@ -24,7 +24,7 @@ from iDiffIR.annotation import (
     validate_reference_compatibility,
 )
 from iDiffIR.BamfileIO import BamPreflightSummary, validate_bam_inputs
-from iDiffIR.config import EventType, IDiffIRRunConfig, MultipleTestMethod
+from iDiffIR.config import EventType, IDiffIRRunConfig, InferenceMode, MultipleTestMethod
 from iDiffIR.genomespy import export_genomespy_specs_batch
 from iDiffIR.IntronModel import ExonModel, IntronModel, makeModels
 from iDiffIR.observability import (
@@ -166,6 +166,17 @@ def build_parser() -> ArgumentParser:
         help="export GenomeSpy 1.3.0 JSON locus specs for tested genes",
     )
     parser.add_argument(
+        "--inference-mode",
+        dest="inference_mode",
+        choices=[mode.value for mode in InferenceMode],
+        type=str,
+        default=InferenceMode.HISTORICAL_EXPLORATORY.value,
+        help=(
+            "explicit inference mode: historical_exploratory (default, unqualified) or "
+            "historical_reproduction (legacy parity reproduction)"
+        ),
+    )
+    parser.add_argument(
         "genemodel",
         type=str,
         help="gene model file: NAME.gtf[.gz] | NAME.gff3[.gz]",
@@ -204,6 +215,7 @@ def parse_config(argv: Sequence[str] | None = None) -> IDiffIRRunConfig:
             reference_assembly=str(args.reference_assembly),
             write_artifacts=bool(args.write_artifacts),
             export_genomespy_specs=bool(args.export_genomespy_specs),
+            inference_mode=InferenceMode(args.inference_mode),
         )
     except ValidationError as exc:
         emit_exception("idiffir_invalid_arguments", exc)
@@ -358,12 +370,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             except ValueError as exc:
                 sys.exit(f"Incompatible reference/annotation coordinates: {exc}")
             writeStatus("Making reduced models", config.verbose)
+            if config.inference_mode == InferenceMode.HISTORICAL_EXPLORATORY:
+                sys.stderr.write(
+                    "[iDiffIR:qualification] "
+                    f"mode={config.inference_mode.value} "
+                    "qualification=unqualified_historical_exploratory "
+                    f"mult_test={config.mult_test.value} "
+                    "qualified_significance_available=false\n"
+                )
             gene_records = makeModels(
                 catalog,
                 config.outdir,
                 verbose=config.verbose,
                 exonic=config.event == EventType.SE,
                 procs=config.procs,
+                historical_se_flanks=(
+                    config.inference_mode == InferenceMode.HISTORICAL_REPRODUCTION
+                ),
             )
             _run_analysis(config, catalog, gene_records, nspace, preflight)
             emit_event(
