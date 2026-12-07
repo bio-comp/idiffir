@@ -1,22 +1,22 @@
-"""Verified coordinate-exact, sample-specific intron measurement and evidence classes.
+"""Verified coordinate-exact, deletion-aware, sample-specific intron measurement.
 
 This module is intentionally separate from the preserved historical estimator in
-:mod:`iDiffIR.Stat`. It provides:
+:mod:`iDiffIR.Stat`. It establishes:
 
 - Exact 1-based closed ``[start, end]`` -> 0-based half-open ``[start - 1, end)``
-  coordinate conversion (measuring all ``end - start + 1`` intronic bases without
-  the historical ``[(s + 1) : e]`` 1-bp truncation).
-- Sample-specific raw evidence extraction without cross-replicate junction-set
-  intersection, explicitly distinguishing ``measured``, ``measured_zero``,
-  ``missing_evidence``, and ``insufficient_evidence``.
-- Four explicitly separated evidence classes:
-  1. ``intronic_body_depths`` / ``intronic_body_mean``
-  2. ``exon_intron_boundary_reads`` (plus left/right and strand-oriented donor/acceptor)
-  3. ``complete_intron_spanning_reads``
-  4. ``excision_junction_reads``
-- Explicit read-eligibility telemetry and candidate assay-strandedness /
-  paired-fragment / overlapping-transcription policy contracts without silently
-  mutating historical filtering.
+  coordinate conversion (measuring all ``end - start + 1`` intronic bases).
+- Deletion-aware evidence semantics matching SAMv1 / ``pysam.get_aligned_pairs(
+  matches_only=True)``: only query-aligned ``M``/``=``/``X`` bases can support
+  intronic depth, exon-intron boundaries, or complete-intron spans; deletions
+  (``D``) are tracked separately and never manufacture aligned sequence support.
+- Cohort reference reconciliation via :func:`reconcile_contig_dictionaries` and
+  :func:`extract_alignment_contig_metadata` (rejecting ``LN``/``M5``/``AS``
+  conflicts while preserving missing-contig and unresolved identity states).
+- Distinct observation counting (by alignment record or ``(RG, QNAME)``
+  fragment) applied consistently across counts AND per-base coverage depths,
+  preventing multi-category inflation of ``min_informative_reads``.
+- Fail-closed read-policy enforcement: refuses unimplemented annotation-dependent
+  ``overlap_policy`` values rather than echoing unenforced claims.
 """
 
 from __future__ import annotations
@@ -29,7 +29,34 @@ from typing import Literal
 import pysam
 from pydantic import BaseModel, ConfigDict, Field
 
-from iDiffIR.BamfileIO import REFERENCE_MATCH_OPS, STRAND_TAG, CigarOp, open_alignment_file
+from iDiffIR.annotation import (
+    ContigReferenceMetadata,
+    ReferenceIdentityEvidenceLevel,
+    compute_file_sha256,
+    reconcile_contig_dictionaries,
+)
+from iDiffIR.BamfileIO import (
+    REFERENCE_MATCH_OPS,
+    STRAND_TAG,
+    CigarOp,
+    extract_alignment_contig_metadata,
+    open_alignment_file,
+)
+
+CountUnit = Literal["read", "fragment"]
+DepthUnit = Literal["read_base", "fragment_base"]
+ObsKey = tuple[str | None, str]
+
+_ENFORCED_BAM_POLICY_FIELDS: tuple[str, ...] = (
+    "exclude_unmapped",
+    "exclude_secondary",
+    "exclude_supplementary",
+    "exclude_duplicates",
+    "exclude_qc_fail",
+    "min_mapq",
+    "strandedness",
+    "paired_fragment_policy",
+)
 
 
 class MeasurementEvidenceState(StrEnum):
@@ -95,7 +122,20 @@ HISTORICAL_READ_ELIGIBILITY_POLICY = ReadEligibilityPolicy(
 )
 
 CANDIDATE_STRICT_READ_ELIGIBILITY_POLICY = ReadEligibilityPolicy(
-    policy_name="candidate_strict_unapproved_default",
+    policy_name="candidate_strict_bam_unapproved_default",
+    exclude_unmapped=True,
+    exclude_secondary=True,
+    exclude_supplementary=True,
+    exclude_duplicates=True,
+    exclude_qc_fail=True,
+    min_mapq=1,
+    strandedness=AssayStrandedness.UNSTRANDED,
+    paired_fragment_policy=PairedFragmentPolicy.FRAGMENT_DEDUPLICATED_BY_QNAME,
+    overlap_policy=OverlapTranscriptionPolicy.ALLOW_ALL_HISTORICAL,
+)
+
+PROPOSED_OVERLAP_AWARE_POLICY = ReadEligibilityPolicy(
+    policy_name="proposed_overlap_aware_requires_annotation_context",
     exclude_unmapped=True,
     exclude_secondary=True,
     exclude_supplementary=True,
@@ -132,21 +172,31 @@ class SampleReadFlagSummary(BaseModel):
 class SampleIntronEvidence(BaseModel):
     """Sample-specific, coordinate-exact evidence for one annotated 1-based closed intron.
 
-    The four evidence classes are intentionally separated and are NOT claimed to
-    be interchangeable or calibrated molecule-fraction measurements.
+    All count fields share ``count_unit`` (``"read"`` or ``"fragment"`` keyed by
+    ``(RG, QNAME)``) and ``intronic_body_depths`` uses matching ``depth_unit``
+    (``"read_base"`` or ``"fragment_base"``). Separated evidence classes are NOT
+    interchangeable or calibrated molecule-fraction measurements.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     sample_id: str = Field(min_length=1)
+    bam_sha256: str = Field(min_length=64, max_length=64)
     chrom: str = Field(min_length=1)
     intron_start: int = Field(ge=1)
     intron_end: int = Field(ge=1)
     strand: Literal["+", "-", "."]
     intron_length: int = Field(ge=1)
     coordinate_system: Literal["1-based-closed"] = "1-based-closed"
+    count_unit: CountUnit
+    depth_unit: DepthUnit
+    min_boundary_anchor: int = Field(ge=1)
+    min_informative_reads: int = Field(ge=0)
+    contig_metadata: ContigReferenceMetadata | None
+    reference_identity_evidence: ReferenceIdentityEvidenceLevel
     evidence_state: MeasurementEvidenceState
     excision_state: MeasurementEvidenceState
+    informative_observations: int | None
     intronic_body_depths: tuple[int, ...] | None
     intronic_body_mean: float | None
     left_boundary_reads: int | None
@@ -156,12 +206,15 @@ class SampleIntronEvidence(BaseModel):
     acceptor_boundary_reads: int | None
     complete_intron_spanning_reads: int | None
     excision_junction_reads: int | None
+    intronic_deletion_reads: int | None
+    complete_intron_deletion_reads: int | None
     flag_summary: SampleReadFlagSummary
     policy: ReadEligibilityPolicy
+    enforced_policy_fields: tuple[str, ...] = _ENFORCED_BAM_POLICY_FIELDS
 
 
 class CohortIntronEvidence(BaseModel):
-    """Collection of independent per-sample intron evidence without cross-sample intersection."""
+    """Independent per-sample intron evidence with reconciled cohort reference provenance."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -169,7 +222,14 @@ class CohortIntronEvidence(BaseModel):
     intron_start: int = Field(ge=1)
     intron_end: int = Field(ge=1)
     strand: Literal["+", "-", "."]
+    coordinate_system: Literal["1-based-closed"] = "1-based-closed"
+    min_boundary_anchor: int = Field(ge=1)
+    min_informative_reads: int = Field(ge=0)
+    reference_identity_evidence: ReferenceIdentityEvidenceLevel
+    header_assembly: str | None
+    reconciled_contig_metadata: ContigReferenceMetadata | None
     policy: ReadEligibilityPolicy
+    enforced_policy_fields: tuple[str, ...] = _ENFORCED_BAM_POLICY_FIELDS
     samples: tuple[SampleIntronEvidence, ...]
 
 
@@ -180,6 +240,15 @@ def to_zero_based_half_open(start_1b: int, end_1b: int) -> tuple[int, int]:
             f"Invalid 1-based closed interval [{start_1b}, {end_1b}]: require 1 <= start <= end."
         )
     return start_1b - 1, end_1b
+
+
+def _validate_executable_policy(policy: ReadEligibilityPolicy) -> None:
+    if policy.overlap_policy != OverlapTranscriptionPolicy.ALLOW_ALL_HISTORICAL:
+        raise ValueError(
+            f"Unsupported active overlap_policy='{policy.overlap_policy.value}': "
+            "standalone BAM measurement has no overlapping-annotation context and refuses "
+            "to claim overlap-ambiguity exclusion without enforceable annotation inputs."
+        )
 
 
 def _read_matches_strandedness(
@@ -231,22 +300,24 @@ def _is_read_eligible(
     )
 
 
-def _extract_cigar_blocks_and_skips(
+def _extract_cigar_aligned_segments(
     read: pysam.AlignedSegment,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
-    """Return ``(match_segments_0b, contiguous_blocks_0b, n_skips_0b)`` for one read.
+    """Return ``(aligned_blocks_0b, deletions_0b, n_skips_0b)`` for one alignment record.
 
-    - ``match_segments_0b`` contains exact ``M``/``=``/``X`` 0-based half-open
-      reference intervals (deletions ``D`` advance reference without adding depth).
-    - ``contiguous_blocks_0b`` merges adjacent reference-consuming operations
-      within one ungapped/indel-bearing exon block and splits ONLY on ``N``.
-    - ``n_skips_0b`` contains exact ``N`` reference-skip 0-based half-open intervals.
+    - ``aligned_blocks_0b`` contains contiguous query-supported reference blocks
+      formed strictly from ``M``/``=``/``X`` operations (merging across query
+      insertions ``I`` only, and splitting on both ``D`` deletions and ``N``
+      reference skips). Every coordinate inside ``aligned_blocks_0b`` matches
+      ``pysam.AlignedSegment.get_aligned_pairs(matches_only=True)``.
+    - ``deletions_0b`` contains exact ``D`` reference-deletion intervals.
+    - ``n_skips_0b`` contains exact ``N`` reference-skip intervals.
     """
     if not read.cigartuples:
         return [], [], []
 
-    match_segments: list[tuple[int, int]] = []
-    contiguous_blocks: list[tuple[int, int]] = []
+    aligned_blocks: list[tuple[int, int]] = []
+    deletions: list[tuple[int, int]] = []
     n_skips: list[tuple[int, int]] = []
 
     ref_pos = int(read.reference_start)
@@ -259,28 +330,28 @@ def _extract_cigar_blocks_and_skips(
             continue
         if op in REFERENCE_MATCH_OPS:
             seg_end = ref_pos + op_len
-            match_segments.append((ref_pos, seg_end))
             if block_start is None:
                 block_start = ref_pos
             block_end = seg_end
             ref_pos = seg_end
         elif op == CigarOp.DELETE:
-            seg_end = ref_pos + op_len
-            if block_start is None:
-                block_start = ref_pos
-            block_end = seg_end
-            ref_pos = seg_end
+            if block_start is not None and block_end is not None:
+                aligned_blocks.append((block_start, block_end))
+                block_start = None
+                block_end = None
+            deletions.append((ref_pos, ref_pos + op_len))
+            ref_pos += op_len
         elif op == CigarOp.GAP:
             if block_start is not None and block_end is not None:
-                contiguous_blocks.append((block_start, block_end))
+                aligned_blocks.append((block_start, block_end))
                 block_start = None
                 block_end = None
             n_skips.append((ref_pos, ref_pos + op_len))
             ref_pos += op_len
 
     if block_start is not None and block_end is not None:
-        contiguous_blocks.append((block_start, block_end))
-    return match_segments, contiguous_blocks, n_skips
+        aligned_blocks.append((block_start, block_end))
+    return aligned_blocks, deletions, n_skips
 
 
 def _record_read_flags(read: pysam.AlignedSegment, counts: dict[str, int]) -> None:
@@ -306,25 +377,45 @@ def _record_read_flags(read: pysam.AlignedSegment, counts: dict[str, int]) -> No
             counts["proper_pair"] += 1
 
 
+def _observation_key(read: pysam.AlignedSegment, *, dedup: bool, record_idx: int) -> ObsKey:
+    if not dedup:
+        return (None, f"read:{record_idx}")
+    rg_val = str(read.get_tag("RG")) if read.has_tag("RG") else None
+    return (rg_val, str(read.query_name or f"unnamed:{record_idx}"))
+
+
 def _missing_sample_evidence(
     *,
     sample_id: str,
+    bam_sha256: str,
     chrom: str,
     intron_start: int,
     intron_end: int,
     strand: Literal["+", "-", "."],
     intron_len: int,
+    count_unit: CountUnit,
+    depth_unit: DepthUnit,
+    min_boundary_anchor: int,
+    min_informative_reads: int,
     policy: ReadEligibilityPolicy,
 ) -> SampleIntronEvidence:
     return SampleIntronEvidence(
         sample_id=sample_id,
+        bam_sha256=bam_sha256,
         chrom=chrom,
         intron_start=intron_start,
         intron_end=intron_end,
         strand=strand,
         intron_length=intron_len,
+        count_unit=count_unit,
+        depth_unit=depth_unit,
+        min_boundary_anchor=min_boundary_anchor,
+        min_informative_reads=min_informative_reads,
+        contig_metadata=None,
+        reference_identity_evidence="unresolved",
         evidence_state=MeasurementEvidenceState.MISSING_EVIDENCE,
         excision_state=MeasurementEvidenceState.MISSING_EVIDENCE,
+        informative_observations=None,
         intronic_body_depths=None,
         intronic_body_mean=None,
         left_boundary_reads=None,
@@ -334,185 +425,169 @@ def _missing_sample_evidence(
         acceptor_boundary_reads=None,
         complete_intron_spanning_reads=None,
         excision_junction_reads=None,
+        intronic_deletion_reads=None,
+        complete_intron_deletion_reads=None,
         flag_summary=SampleReadFlagSummary(),
         policy=policy,
     )
 
 
-def _increment_evidence_bucket(
-    *,
-    matched: bool,
-    dedup: bool,
-    qname: str,
-    seen: set[str],
-    current: int,
-) -> int:
-    if not matched:
-        return current
-    if dedup and qname in seen:
-        return current
-    seen.add(qname)
-    return current + 1
-
-
 def _accumulate_eligible_read(
     read: pysam.AlignedSegment,
     *,
+    obs_key: ObsKey,
     win_start0: int,
     win_end0: int,
     contig_len: int,
     min_boundary_anchor: int,
     dedup: bool,
     depths: list[int],
-    seen: dict[str, set[str]],
-    ev_counts: dict[str, int],
+    seen_depth_pos: dict[ObsKey, set[int]],
+    seen: dict[str, set[ObsKey]],
 ) -> None:
-    match_segs, blocks, skips = _extract_cigar_blocks_and_skips(read)
-    for seg_s, seg_e in match_segs:
+    aligned_blocks, deletions, skips = _extract_cigar_aligned_segments(read)
+    frag_covered = seen_depth_pos.setdefault(obs_key, set()) if dedup else None
+
+    for seg_s, seg_e in aligned_blocks:
         ov_s = max(seg_s, win_start0)
         ov_e = min(seg_e, win_end0)
-        if ov_e > ov_s:
-            for pos in range(ov_s - win_start0, ov_e - win_start0):
-                depths[pos] += 1
+        if ov_e <= ov_s:
+            continue
+        for pos in range(ov_s - win_start0, ov_e - win_start0):
+            if frag_covered is not None:
+                if pos in frag_covered:
+                    continue
+                frag_covered.add(pos)
+            depths[pos] += 1
 
-    qname = str(read.query_name or "")
-    has_excision = any(skip_s == win_start0 and skip_e == win_end0 for skip_s, skip_e in skips)
-    ev_counts["excision"] = _increment_evidence_bucket(
-        matched=has_excision,
-        dedup=dedup,
-        qname=qname,
-        seen=seen["excision"],
-        current=ev_counts["excision"],
-    )
-    crosses_left = win_start0 >= min_boundary_anchor and any(
+    if any(skip_s == win_start0 and skip_e == win_end0 for skip_s, skip_e in skips):
+        seen["excision"].add(obs_key)
+
+    if win_start0 >= min_boundary_anchor and any(
         b_s <= win_start0 - min_boundary_anchor and b_e >= win_start0 + min_boundary_anchor
-        for b_s, b_e in blocks
-    )
-    ev_counts["left"] = _increment_evidence_bucket(
-        matched=crosses_left,
-        dedup=dedup,
-        qname=qname,
-        seen=seen["left"],
-        current=ev_counts["left"],
-    )
-    crosses_right = (win_end0 + min_boundary_anchor) <= contig_len and any(
+        for b_s, b_e in aligned_blocks
+    ):
+        seen["left"].add(obs_key)
+
+    if (win_end0 + min_boundary_anchor) <= contig_len and any(
         b_s <= win_end0 - min_boundary_anchor and b_e >= win_end0 + min_boundary_anchor
-        for b_s, b_e in blocks
-    )
-    ev_counts["right"] = _increment_evidence_bucket(
-        matched=crosses_right,
-        dedup=dedup,
-        qname=qname,
-        seen=seen["right"],
-        current=ev_counts["right"],
-    )
-    spans_complete = any(b_s <= win_start0 and b_e >= win_end0 for b_s, b_e in blocks)
-    ev_counts["spanning"] = _increment_evidence_bucket(
-        matched=spans_complete,
-        dedup=dedup,
-        qname=qname,
-        seen=seen["spanning"],
-        current=ev_counts["spanning"],
-    )
+        for b_s, b_e in aligned_blocks
+    ):
+        seen["right"].add(obs_key)
+
+    if any(b_s <= win_start0 and b_e >= win_end0 for b_s, b_e in aligned_blocks):
+        seen["spanning"].add(obs_key)
+
+    if any(max(d_s, win_start0) < min(d_e, win_end0) for d_s, d_e in deletions):
+        seen["intronic_del"].add(obs_key)
+    if any(d_s <= win_start0 and d_e >= win_end0 for d_s, d_e in deletions):
+        seen["complete_del"].add(obs_key)
 
 
-def measure_sample_intron_evidence(
-    alignment_path: Path | str,
+def _measure_from_stream(
+    stream: pysam.AlignmentFile,
     *,
+    alignment_path: Path,
     sample_id: str,
+    bam_sha256: str,
     chrom: str,
     intron_start: int,
     intron_end: int,
-    strand: Literal["+", "-", "."] = "+",
-    policy: ReadEligibilityPolicy = HISTORICAL_READ_ELIGIBILITY_POLICY,
-    min_boundary_anchor: int = 1,
-    min_informative_reads: int = 1,
-    reference_fasta: Path | str | None = None,
+    strand: Literal["+", "-", "."],
+    policy: ReadEligibilityPolicy,
+    min_boundary_anchor: int,
+    min_informative_reads: int,
+    header_meta: dict[str, ContigReferenceMetadata],
 ) -> SampleIntronEvidence:
-    """Measure exact, separated intron evidence classes for one sample alignment file."""
-    if min_boundary_anchor < 1:
-        raise ValueError("min_boundary_anchor must be >= 1.")
-    if min_informative_reads < 0:
-        raise ValueError("min_informative_reads must be >= 0.")
-
     win_start0, win_end0 = to_zero_based_half_open(intron_start, intron_end)
     intron_len = win_end0 - win_start0
+    dedup = policy.paired_fragment_policy == PairedFragmentPolicy.FRAGMENT_DEDUPLICATED_BY_QNAME
+    count_unit: CountUnit = "fragment" if dedup else "read"
+    depth_unit: DepthUnit = "fragment_base" if dedup else "read_base"
 
-    with open_alignment_file(alignment_path, reference_fasta=reference_fasta) as stream:
-        ref_lengths = {
-            str(ref): int(length)
-            for ref, length in zip(stream.references, stream.lengths, strict=True)
-        }
-        if chrom not in ref_lengths:
-            return _missing_sample_evidence(
-                sample_id=sample_id,
-                chrom=chrom,
-                intron_start=intron_start,
-                intron_end=intron_end,
-                strand=strand,
-                intron_len=intron_len,
-                policy=policy,
-            )
-
-        contig_len = ref_lengths[chrom]
-        if intron_end > contig_len:
-            raise ValueError(
-                f"Intron [{intron_start}, {intron_end}] on '{chrom}' exceeds reference "
-                f"contig length {contig_len} in '{alignment_path}'."
-            )
-
-        depths = [0] * intron_len
-        ev_counts = {"left": 0, "right": 0, "spanning": 0, "excision": 0}
-        seen: dict[str, set[str]] = {
-            "left": set(),
-            "right": set(),
-            "spanning": set(),
-            "excision": set(),
-        }
-        counts = dict.fromkeys(
-            (
-                "total",
-                "primary",
-                "secondary",
-                "supplementary",
-                "duplicate",
-                "unmapped",
-                "qc_fail",
-                "reverse",
-                "forward",
-                "mapq0",
-                "paired",
-                "proper_pair",
-                "eligible",
-                "excluded",
-            ),
-            0,
+    contig_meta = header_meta.get(chrom)
+    if contig_meta is None:
+        return _missing_sample_evidence(
+            sample_id=sample_id,
+            bam_sha256=bam_sha256,
+            chrom=chrom,
+            intron_start=intron_start,
+            intron_end=intron_end,
+            strand=strand,
+            intron_len=intron_len,
+            count_unit=count_unit,
+            depth_unit=depth_unit,
+            min_boundary_anchor=min_boundary_anchor,
+            min_informative_reads=min_informative_reads,
+            policy=policy,
         )
-        dedup = policy.paired_fragment_policy == PairedFragmentPolicy.FRAGMENT_DEDUPLICATED_BY_QNAME
-        fetch_start0 = max(0, win_start0 - min_boundary_anchor)
-        fetch_end0 = min(contig_len, win_end0 + min_boundary_anchor)
 
-        for read in stream.fetch(chrom, fetch_start0, fetch_end0):
-            _record_read_flags(read, counts)
-            if not _is_read_eligible(read, target_strand=strand, policy=policy):
-                counts["excluded"] += 1
-                continue
-            counts["eligible"] += 1
-            _accumulate_eligible_read(
-                read,
-                win_start0=win_start0,
-                win_end0=win_end0,
-                contig_len=contig_len,
-                min_boundary_anchor=min_boundary_anchor,
-                dedup=dedup,
-                depths=depths,
-                seen=seen,
-                ev_counts=ev_counts,
-            )
+    contig_len = contig_meta.length
+    if intron_end > contig_len:
+        raise ValueError(
+            f"Intron [{intron_start}, {intron_end}] on '{chrom}' exceeds reference "
+            f"contig length {contig_len} in '{alignment_path}'."
+        )
 
-    left_count, right_count = ev_counts["left"], ev_counts["right"]
-    spanning_count, excision_count = ev_counts["spanning"], ev_counts["excision"]
-    boundary_total = left_count + right_count
+    depths = [0] * intron_len
+    seen_depth_pos: dict[ObsKey, set[int]] = {}
+    seen: dict[str, set[ObsKey]] = {
+        "left": set(),
+        "right": set(),
+        "spanning": set(),
+        "excision": set(),
+        "intronic_del": set(),
+        "complete_del": set(),
+    }
+    counts = dict.fromkeys(
+        (
+            "total",
+            "primary",
+            "secondary",
+            "supplementary",
+            "duplicate",
+            "unmapped",
+            "qc_fail",
+            "reverse",
+            "forward",
+            "mapq0",
+            "paired",
+            "proper_pair",
+            "eligible",
+            "excluded",
+        ),
+        0,
+    )
+    fetch_start0 = max(0, win_start0 - min_boundary_anchor)
+    fetch_end0 = min(contig_len, win_end0 + min_boundary_anchor)
+
+    for rec_idx, read in enumerate(stream.fetch(chrom, fetch_start0, fetch_end0)):
+        _record_read_flags(read, counts)
+        if not _is_read_eligible(read, target_strand=strand, policy=policy):
+            counts["excluded"] += 1
+            continue
+        counts["eligible"] += 1
+        obs_key = _observation_key(read, dedup=dedup, record_idx=rec_idx)
+        _accumulate_eligible_read(
+            read,
+            obs_key=obs_key,
+            win_start0=win_start0,
+            win_end0=win_end0,
+            contig_len=contig_len,
+            min_boundary_anchor=min_boundary_anchor,
+            dedup=dedup,
+            depths=depths,
+            seen_depth_pos=seen_depth_pos,
+            seen=seen,
+        )
+
+    left_count = len(seen["left"])
+    right_count = len(seen["right"])
+    boundary_distinct = len(seen["left"] | seen["right"])
+    spanning_count = len(seen["spanning"])
+    excision_count = len(seen["excision"])
+    informative_obs = len(seen["excision"] | seen["left"] | seen["right"] | seen["spanning"])
+
     donor_boundary: int | None = (
         right_count if strand == "-" else (left_count if strand == "+" else None)
     )
@@ -526,32 +601,44 @@ def measure_sample_intron_evidence(
         if excision_count > 0
         else MeasurementEvidenceState.MEASURED_ZERO
     )
-    informative_total = excision_count + boundary_total + spanning_count
     if counts["eligible"] == 0 and sum(depths) == 0:
         evidence_state = MeasurementEvidenceState.MEASURED_ZERO
-    elif informative_total < min_informative_reads:
+    elif informative_obs < min_informative_reads:
         evidence_state = MeasurementEvidenceState.INSUFFICIENT_EVIDENCE
     else:
         evidence_state = MeasurementEvidenceState.MEASURED
 
+    id_evidence: ReferenceIdentityEvidenceLevel = (
+        "sequence_verified" if contig_meta.md5 is not None else "name_length_compatible"
+    )
     return SampleIntronEvidence(
         sample_id=sample_id,
+        bam_sha256=bam_sha256,
         chrom=chrom,
         intron_start=intron_start,
         intron_end=intron_end,
         strand=strand,
         intron_length=intron_len,
+        count_unit=count_unit,
+        depth_unit=depth_unit,
+        min_boundary_anchor=min_boundary_anchor,
+        min_informative_reads=min_informative_reads,
+        contig_metadata=contig_meta,
+        reference_identity_evidence=id_evidence,
         evidence_state=evidence_state,
         excision_state=excision_state,
+        informative_observations=informative_obs,
         intronic_body_depths=tuple(depths),
         intronic_body_mean=body_mean,
         left_boundary_reads=left_count,
         right_boundary_reads=right_count,
-        exon_intron_boundary_reads=boundary_total,
+        exon_intron_boundary_reads=boundary_distinct,
         donor_boundary_reads=donor_boundary,
         acceptor_boundary_reads=acceptor_boundary,
         complete_intron_spanning_reads=spanning_count,
         excision_junction_reads=excision_count,
+        intronic_deletion_reads=len(seen["intronic_del"]),
+        complete_intron_deletion_reads=len(seen["complete_del"]),
         flag_summary=SampleReadFlagSummary(
             total_records=counts["total"],
             primary_records=counts["primary"],
@@ -572,6 +659,85 @@ def measure_sample_intron_evidence(
     )
 
 
+def measure_sample_intron_evidence(
+    alignment_path: Path | str,
+    *,
+    sample_id: str,
+    chrom: str,
+    intron_start: int,
+    intron_end: int,
+    strand: Literal["+", "-", "."] = "+",
+    policy: ReadEligibilityPolicy = HISTORICAL_READ_ELIGIBILITY_POLICY,
+    min_boundary_anchor: int = 1,
+    min_informative_reads: int = 1,
+    reference_fasta: Path | str | None = None,
+) -> SampleIntronEvidence:
+    """Measure exact, deletion-aware, separated intron evidence classes for one sample."""
+    if min_boundary_anchor < 1:
+        raise ValueError("min_boundary_anchor must be >= 1.")
+    if min_informative_reads < 0:
+        raise ValueError("min_informative_reads must be >= 0.")
+    _validate_executable_policy(policy)
+    to_zero_based_half_open(intron_start, intron_end)
+
+    path_obj = Path(alignment_path)
+    bam_sha = compute_file_sha256(path_obj)
+    with open_alignment_file(path_obj, reference_fasta=reference_fasta) as stream:
+        header_meta = extract_alignment_contig_metadata(stream, source_label=str(path_obj))
+        return _measure_from_stream(
+            stream,
+            alignment_path=path_obj,
+            sample_id=sample_id,
+            bam_sha256=bam_sha,
+            chrom=chrom,
+            intron_start=intron_start,
+            intron_end=intron_end,
+            strand=strand,
+            policy=policy,
+            min_boundary_anchor=min_boundary_anchor,
+            min_informative_reads=min_informative_reads,
+            header_meta=header_meta,
+        )
+
+
+def _reconcile_cohort_reference(
+    sample_headers: list[tuple[str, dict[str, ContigReferenceMetadata]]],
+    *,
+    chrom: str,
+) -> tuple[ContigReferenceMetadata | None, ReferenceIdentityEvidenceLevel, str | None]:
+    present_for_chrom = [(label, meta) for label, meta in sample_headers if chrom in meta]
+    all_assemblies = {
+        meta.assembly
+        for _, header in sample_headers
+        for meta in header.values()
+        if meta.assembly is not None
+    }
+    if len(all_assemblies) > 1:
+        raise ValueError(
+            f"Conflicting BAM header @SQ AS assembly identifiers across cohort: "
+            f"{sorted(all_assemblies)}."
+        )
+
+    common_contigs = (
+        sorted(set.intersection(*(set(header.keys()) for _, header in sample_headers)))
+        if sample_headers
+        else []
+    )
+    if common_contigs:
+        reconcile_contig_dictionaries(sample_headers, target_contigs=common_contigs)
+
+    if not present_for_chrom:
+        header_asm = next(iter(all_assemblies)) if all_assemblies else None
+        return None, "unresolved", header_asm
+
+    reconciled_map, id_evidence, chrom_asm = reconcile_contig_dictionaries(
+        present_for_chrom,
+        target_contigs=[chrom],
+    )
+    header_asm = chrom_asm or (next(iter(all_assemblies)) if all_assemblies else None)
+    return reconciled_map[chrom], id_evidence, header_asm
+
+
 def measure_cohort_intron_evidence(
     sample_alignments: Sequence[tuple[str, Path | str]],
     *,
@@ -584,30 +750,63 @@ def measure_cohort_intron_evidence(
     min_informative_reads: int = 1,
     reference_fasta: Path | str | None = None,
 ) -> CohortIntronEvidence:
-    """Measure sample-specific intron evidence across a cohort without junction intersection."""
+    """Measure sample-specific intron evidence across a cohort with reference reconciliation."""
+    if min_boundary_anchor < 1:
+        raise ValueError("min_boundary_anchor must be >= 1.")
+    if min_informative_reads < 0:
+        raise ValueError("min_informative_reads must be >= 0.")
+    _validate_executable_policy(policy)
+    to_zero_based_half_open(intron_start, intron_end)
+
     sample_ids = [sid for sid, _ in sample_alignments]
     if len(sample_ids) != len(set(sample_ids)):
         raise ValueError(f"Duplicate sample_id values in cohort measurement: {sample_ids}.")
-    measured = tuple(
-        measure_sample_intron_evidence(
-            bam_path,
-            sample_id=sample_id,
-            chrom=chrom,
-            intron_start=intron_start,
-            intron_end=intron_end,
-            strand=strand,
-            policy=policy,
-            min_boundary_anchor=min_boundary_anchor,
-            min_informative_reads=min_informative_reads,
-            reference_fasta=reference_fasta,
-        )
-        for sample_id, bam_path in sample_alignments
+
+    sample_headers: list[tuple[str, dict[str, ContigReferenceMetadata]]] = []
+    sample_shas: dict[str, str] = {}
+    for sample_id, bam_path in sample_alignments:
+        path_obj = Path(bam_path)
+        sample_shas[sample_id] = compute_file_sha256(path_obj)
+        with open_alignment_file(path_obj, reference_fasta=reference_fasta) as stream:
+            sample_headers.append(
+                (sample_id, extract_alignment_contig_metadata(stream, source_label=str(path_obj)))
+            )
+
+    reconciled_meta, id_evidence, header_asm = _reconcile_cohort_reference(
+        sample_headers, chrom=chrom
     )
+    header_by_id = dict(sample_headers)
+    measured: list[SampleIntronEvidence] = []
+    for sample_id, bam_path in sample_alignments:
+        path_obj = Path(bam_path)
+        with open_alignment_file(path_obj, reference_fasta=reference_fasta) as stream:
+            measured.append(
+                _measure_from_stream(
+                    stream,
+                    alignment_path=path_obj,
+                    sample_id=sample_id,
+                    bam_sha256=sample_shas[sample_id],
+                    chrom=chrom,
+                    intron_start=intron_start,
+                    intron_end=intron_end,
+                    strand=strand,
+                    policy=policy,
+                    min_boundary_anchor=min_boundary_anchor,
+                    min_informative_reads=min_informative_reads,
+                    header_meta=header_by_id[sample_id],
+                )
+            )
+
     return CohortIntronEvidence(
         chrom=chrom,
         intron_start=intron_start,
         intron_end=intron_end,
         strand=strand,
+        min_boundary_anchor=min_boundary_anchor,
+        min_informative_reads=min_informative_reads,
+        reference_identity_evidence=id_evidence,
+        header_assembly=header_asm,
+        reconciled_contig_metadata=reconciled_meta,
         policy=policy,
-        samples=measured,
+        samples=tuple(measured),
     )

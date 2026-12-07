@@ -340,6 +340,7 @@ def build_locus_genomespy_spec_from_bundle(
         f"{limitation_note} | "
         f"manifest_sha256={manifest_sha256[:16]} | "
         f"annotation_sha256={manifest.annotation_sha256[:16]} | "
+        f"artifact_schema={manifest.schema_version} | "
         f"genomespy_schema={GENOMESPY_SCHEMA_VERSION}"
     )
 

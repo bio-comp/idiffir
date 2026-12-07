@@ -572,7 +572,7 @@ def test_r2_f05_artifact_integrity_containment_and_safe_filenames(tmp_path: Path
         "tested": 1,
         "untested": 1,
         "unassessable": 0,
-        "significant": 0,
+        "historical_threshold_crossed": 0,
     }
     p_pop = artifact_dir / "m_pop.json"
     p_pop.write_text(json.dumps(m_pop), encoding="utf-8")

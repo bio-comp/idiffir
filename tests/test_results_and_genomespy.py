@@ -132,7 +132,7 @@ def test_versioned_artifacts_preserve_full_population_and_genomespy_spec(tmp_pat
 
     manifest_path = out_dir / "artifacts" / "manifest.json"
     manifest = load_result_manifest(manifest_path, verify_hashes=True)
-    assert manifest.schema_version == "1.0.0"
+    assert manifest.schema_version == "2.0.0"
     assert manifest.reference.assembly == "synth_tair10"
     assert manifest.population.total_events == 4
     assert manifest.population.tested == 2

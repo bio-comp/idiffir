@@ -351,9 +351,9 @@ def test_r3_f03_artifact_semantics_reject_all_director_controls_and_batch_loads_
     # Additional control 7: tested event significant flag contradicting adj_p_value < fdrlevel
     bad_sig = orig_events.with_columns(
         pl.when(pl.col("status") == "tested")
-        .then(~pl.col("significant"))
-        .otherwise(pl.col("significant"))
-        .alias("significant")
+        .then(~pl.col("historical_threshold_crossed"))
+        .otherwise(pl.col("historical_threshold_crossed"))
+        .alias("historical_threshold_crossed")
     )
     m_sig = _write_variant("bad_sig", table_key="events_table", frame=bad_sig)
     with pytest.raises(ValueError, match="contradicts adj_p_value"):

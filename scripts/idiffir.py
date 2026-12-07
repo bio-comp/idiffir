@@ -34,16 +34,24 @@ from iDiffIR.observability import (
     operation_span,
 )
 from iDiffIR.results import (
+    ExecutionStatus,
+    InferenceQualificationState,
+    QualificationNotice,
     fullTexTable,
     fullTexTableSE,
     summary,
     summarySE,
+    write_qualification_notice,
     write_result_artifacts,
     writeAll,
     writeAllSE,
     writeLists,
 )
-from iDiffIR.Stat import computeIRStatistics, computeSEStatistics
+from iDiffIR.Stat import (
+    DegenerateNullInferenceError,
+    computeIRStatistics,
+    computeSEStatistics,
+)
 
 
 def fileList(raw: str) -> list[str]:
@@ -252,66 +260,141 @@ def _export_specs_if_requested(
     )
 
 
+def _persist_undefined_inference_bundle(
+    *,
+    config: IDiffIRRunConfig,
+    catalog: AnnotationCatalog,
+    gene_records: Sequence[IntronModel],
+    preflight: BamPreflightSummary,
+    error: DegenerateNullInferenceError,
+) -> tuple[Path | None, bool]:
+    """Durably persist undefined-inference measurements without clobbering prior valid bundles."""
+    primary_artifact_dir = config.outdir / "artifacts"
+    prior_exists = (primary_artifact_dir / "manifest.json").exists()
+    target_dir = (
+        config.outdir / "undefined_inference_artifacts" if prior_exists else primary_artifact_dir
+    )
+    manifest_path: Path | None = None
+    if config.write_artifacts or config.export_genomespy_specs:
+        manifest_path = write_result_artifacts(
+            catalog=catalog,
+            gene_records=gene_records,
+            config=config,
+            preflight=preflight,
+            artifact_dir=target_dir,
+            execution_status=ExecutionStatus.UNDEFINED_INFERENCE,
+            inference_failure_reason=str(error),
+        )
+    write_qualification_notice(
+        config.outdir,
+        QualificationNotice(
+            inference_mode=config.inference_mode,
+            inference_qualification=InferenceQualificationState.UNDEFINED_DEGENERATE_NULL,
+            execution_status=ExecutionStatus.UNDEFINED_INFERENCE,
+            mult_test=config.mult_test.value,
+            event_type=config.event,
+            legacy_discovery_lists_written=False,
+            inference_failure_reason=str(error),
+            artifacts_manifest_path=str(manifest_path) if manifest_path is not None else None,
+        ),
+    )
+    return manifest_path, prior_exists
+
+
 def _run_analysis(
     config: IDiffIRRunConfig,
     catalog: AnnotationCatalog,
     gene_records: Sequence[IntronModel],
     nspace: Namespace,
     preflight: BamPreflightSummary,
-) -> Path | None:
+) -> tuple[Path | None, int]:
     a_vals = list(range(config.krange[0], config.krange[1] + 1))
     lists_dir = config.outdir / "lists"
     lists_dir.mkdir(parents=True, exist_ok=True)
+    is_reproduction = config.inference_mode == InferenceMode.HISTORICAL_REPRODUCTION
 
-    if config.event == EventType.IR:
-        writeStatus("Computing statistics", config.verbose)
-        computeIRStatistics(
-            gene_records,
-            nspace,
-            preflight.valid_chroms,
-            preflight.factor1_norm_factors,
-            preflight.factor2_norm_factors,
+    try:
+        if config.event == EventType.IR:
+            writeStatus("Computing statistics", config.verbose)
+            computeIRStatistics(
+                gene_records,
+                nspace,
+                preflight.valid_chroms,
+                preflight.factor1_norm_factors,
+                preflight.factor2_norm_factors,
+            )
+            if is_reproduction:
+                summary_dict = summary(gene_records, a_vals, config.fdrlevel)
+                fullTexTable(summary_dict, lists_dir)
+                writeLists(summary_dict, lists_dir)
+            writeAll(gene_records, a_vals, lists_dir)
+        else:
+            se_records = [rec for rec in gene_records if isinstance(rec, ExonModel)]
+            writeStatus("Computing SE statistics", config.verbose)
+            computeSEStatistics(
+                se_records,
+                nspace,
+                preflight.valid_chroms,
+                preflight.factor1_norm_factors,
+                preflight.factor2_norm_factors,
+            )
+            if is_reproduction:
+                summary_dict_se = summarySE(se_records, a_vals, config.fdrlevel)
+                fullTexTableSE(summary_dict_se, lists_dir)
+            writeAllSE(se_records, a_vals, lists_dir)
+    except DegenerateNullInferenceError as deg_exc:
+        diag_manifest, preserved_prior = _persist_undefined_inference_bundle(
+            config=config,
+            catalog=catalog,
+            gene_records=gene_records,
+            preflight=preflight,
+            error=deg_exc,
         )
-        summary_dict = summary(gene_records, a_vals, config.fdrlevel)
-        fullTexTable(summary_dict, lists_dir)
-        writeLists(summary_dict, lists_dir)
-        writeAll(gene_records, a_vals, lists_dir)
-    else:
-        se_records = [rec for rec in gene_records if isinstance(rec, ExonModel)]
-        writeStatus("Computing SE statistics", config.verbose)
-        computeSEStatistics(
-            se_records,
-            nspace,
-            preflight.valid_chroms,
-            preflight.factor1_norm_factors,
-            preflight.factor2_norm_factors,
+        prior_msg = " Existing accepted artifacts preserved untouched." if preserved_prior else ""
+        sys.stderr.write(
+            f"[iDiffIR:undefined_inference] {deg_exc} manifest={diag_manifest}.{prior_msg}\n"
         )
-        summary_dict_se = summarySE(se_records, a_vals, config.fdrlevel)
-        fullTexTableSE(summary_dict_se, lists_dir)
-        writeAllSE(se_records, a_vals, lists_dir)
+        return diag_manifest, 2
 
-    if not config.write_artifacts and not config.export_genomespy_specs:
-        return None
+    manifest_path: Path | None = None
+    if config.write_artifacts or config.export_genomespy_specs:
+        manifest_path = write_result_artifacts(
+            catalog=catalog,
+            gene_records=gene_records,
+            config=config,
+            preflight=preflight,
+            artifact_dir=config.outdir / "artifacts",
+        )
+        if config.export_genomespy_specs:
+            resolved_asm, _asm_src = reconcile_assembly_declaration(
+                caller_assembly=config.reference_assembly,
+                header_assembly=preflight.header_assembly,
+            )
+            _export_specs_if_requested(
+                manifest_path,
+                gene_records,
+                config.outdir,
+                resolved_asm,
+            )
 
-    manifest_path = write_result_artifacts(
-        catalog=catalog,
-        gene_records=gene_records,
-        config=config,
-        preflight=preflight,
-        artifact_dir=config.outdir / "artifacts",
+    exec_status = (
+        ExecutionStatus.COMPLETED_HISTORICAL_REPRODUCTION
+        if is_reproduction
+        else ExecutionStatus.COMPLETED_UNQUALIFIED_HISTORICAL_EXPLORATORY
     )
-    if config.export_genomespy_specs:
-        resolved_asm, _asm_src = reconcile_assembly_declaration(
-            caller_assembly=config.reference_assembly,
-            header_assembly=preflight.header_assembly,
-        )
-        _export_specs_if_requested(
-            manifest_path,
-            gene_records,
-            config.outdir,
-            resolved_asm,
-        )
-    return manifest_path
+    write_qualification_notice(
+        config.outdir,
+        QualificationNotice(
+            inference_mode=config.inference_mode,
+            inference_qualification=InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY,
+            execution_status=exec_status,
+            mult_test=config.mult_test.value,
+            event_type=config.event,
+            legacy_discovery_lists_written=is_reproduction,
+            artifacts_manifest_path=str(manifest_path) if manifest_path is not None else None,
+        ),
+    )
+    return manifest_path, 0
 
 
 def _bootstrap_observability_safely() -> None:
@@ -388,14 +471,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     config.inference_mode == InferenceMode.HISTORICAL_REPRODUCTION
                 ),
             )
-            _run_analysis(config, catalog, gene_records, nspace, preflight)
+            _manifest_path, exit_code = _run_analysis(
+                config, catalog, gene_records, nspace, preflight
+            )
             emit_event(
                 "idiffir_run_completed",
                 event=config.event.value,
                 gene_count=len(gene_records),
                 valid_chroms=len(preflight.valid_chroms),
+                exit_code=exit_code,
             )
-        return 0
+        return exit_code
     except Exception as exc:
         emit_exception("idiffir_run_failed", exc)
         raise

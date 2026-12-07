@@ -362,10 +362,7 @@ def test_sci_01_to_05_qualification_contract_in_cli_manifest_tables_and_genomesp
     assert bundle.manifest.inference_qualification == "unqualified_historical_exploratory"
     assert bundle.manifest.qualified_significance_available is False
     assert bundle.manifest.population.scientifically_qualified_significant == 0
-    assert (
-        bundle.manifest.population.historical_threshold_crossed
-        == bundle.manifest.population.significant
-    )
+    assert bundle.manifest.population.historical_threshold_crossed == 0
     assert len(bundle.manifest.estimator_limitations) >= 5
 
     # Events Parquet distinguishes historical_threshold_crossed from qualified significance

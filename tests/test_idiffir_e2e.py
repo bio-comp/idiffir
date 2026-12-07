@@ -93,8 +93,9 @@ def test_idiffir_gff3_end_to_end_outputs_directional_ir_metrics(tmp_path: Path) 
     lists_dir = out_dir / "lists"
     introns_path = lists_dir / "allIntrons.txt"
     assert introns_path.exists()
-    assert (lists_dir / "allDIRs.txt").exists()
-    assert (lists_dir / "allDIRGenes.txt").exists()
+    assert not (lists_dir / "allDIRs.txt").exists()
+    assert not (lists_dir / "allDIRGenes.txt").exists()
+    assert (out_dir / "qualification_notice.json").exists()
     assert (out_dir / "artifacts" / "manifest.json").exists()
 
     rows = _read_introns_table(introns_path)
@@ -349,7 +350,8 @@ def test_idiffir_se_mode_end_to_end_with_artifacts_and_genomespy(tmp_path: Path)
     )
     assert cp.returncode == 0, cp.stdout + cp.stderr
     assert (out_dir / "lists" / "allSEs.txt").is_file()
-    assert (out_dir / "lists" / "dirTableSE.tex").is_file()
+    assert not (out_dir / "lists" / "dirTableSE.tex").exists()
+    assert (out_dir / "qualification_notice.json").is_file()
     assert (out_dir / "artifacts" / "manifest.json").is_file()
     assert (out_dir / "artifacts" / "events.parquet").is_file()
     assert (out_dir / "genomespy" / "GSE1.genomespy.json").is_file()

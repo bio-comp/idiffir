@@ -50,7 +50,7 @@ from iDiffIR.BamfileIO import BamPreflightSummary, getDepthsFromBamfiles
 from iDiffIR.config import EventType, IDiffIRRunConfig, InferenceMode
 from iDiffIR.IntronModel import ExonModel, IntronModel
 
-ARTIFACT_SCHEMA_VERSION: Literal["1.0.0"] = "1.0.0"
+ARTIFACT_SCHEMA_VERSION: Literal["2.0.0"] = "2.0.0"
 ESTIMATOR_VERSION: str = "historical_v0.4"
 ESTIMATOR_LIMITATIONS: tuple[str, ...] = (
     "SCI-01 (qv_pi0_zero): Historical QV spline estimator (iDiffIR.multi_test.qvalues) can "
@@ -97,6 +97,47 @@ class InferenceQualificationState(StrEnum):
     UNDEFINED_DEGENERATE_NULL = "undefined_degenerate_null"
     UNASSESSABLE = "unassessable"
     SCIENTIFICALLY_QUALIFIED = "scientifically_qualified"
+
+
+class ExecutionStatus(StrEnum):
+    """Machine-readable execution outcome distinguishing valid runs from undefined inference."""
+
+    COMPLETED_UNQUALIFIED_HISTORICAL_EXPLORATORY = "completed_unqualified_historical_exploratory"
+    COMPLETED_HISTORICAL_REPRODUCTION = "completed_historical_reproduction"
+    UNDEFINED_INFERENCE = "undefined_inference"
+
+
+class QualificationNotice(BaseModel):
+    """Standalone machine-readable qualification notice written even under ``--no-artifacts``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal["2.0.0"] = ARTIFACT_SCHEMA_VERSION
+    estimator_version: str = ESTIMATOR_VERSION
+    inference_mode: InferenceMode
+    inference_qualification: InferenceQualificationState
+    execution_status: ExecutionStatus
+    qualified_significance_available: Literal[False] = False
+    mult_test: str = Field(min_length=1)
+    event_type: EventType
+    legacy_discovery_lists_written: bool
+    legacy_discovery_lists_policy: str = "confined_to_historical_reproduction_mode"
+    inference_failure_reason: str | None = None
+    artifacts_manifest_path: str | None = None
+    estimator_limitations: tuple[str, ...] = ESTIMATOR_LIMITATIONS
+
+
+def write_qualification_notice(
+    outdir: Path,
+    notice: QualificationNotice,
+) -> Path:
+    """Safely write ``qualification_notice.json`` inside ``outdir``."""
+    target = outdir / "qualification_notice.json"
+    return safe_write_text(
+        target,
+        notice.model_dump_json(indent=2) + "\n",
+        base_dir=outdir,
+    )
 
 
 def _validate_hex_sha256(value: str, *, field_name: str) -> str:
@@ -265,7 +306,7 @@ class SampleProvenance(BaseModel):
 
 
 class PopulationSummary(BaseModel):
-    """Complete candidate-event population counts across all assessment states."""
+    """Complete candidate-event population counts across all assessment states (schema 2.0.0)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -273,8 +314,7 @@ class PopulationSummary(BaseModel):
     tested: int = Field(ge=0)
     untested: int = Field(ge=0)
     unassessable: int = Field(ge=0)
-    significant: int = Field(ge=0)
-    historical_threshold_crossed: int | None = Field(default=None, ge=0)
+    historical_threshold_crossed: int = Field(ge=0)
     scientifically_qualified_significant: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
@@ -285,17 +325,10 @@ class PopulationSummary(BaseModel):
                 f"tested ({self.tested}) + untested ({self.untested}) + "
                 f"unassessable ({self.unassessable})."
             )
-        if self.significant > self.tested:
-            raise ValueError(
-                f"Population significant ({self.significant}) cannot exceed tested ({self.tested})."
-            )
-        if (
-            self.historical_threshold_crossed is not None
-            and self.historical_threshold_crossed != self.significant
-        ):
+        if self.historical_threshold_crossed > self.tested:
             raise ValueError(
                 f"Population historical_threshold_crossed ({self.historical_threshold_crossed}) "
-                f"must equal legacy significant ({self.significant})."
+                f"cannot exceed tested ({self.tested})."
             )
         if self.scientifically_qualified_significant > self.tested:
             raise ValueError(
@@ -334,12 +367,14 @@ class ResultArtifactManifest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal["1.0.0"] = ARTIFACT_SCHEMA_VERSION
+    schema_version: Literal["2.0.0"] = ARTIFACT_SCHEMA_VERSION
     estimator_version: str = ESTIMATOR_VERSION
     inference_mode: InferenceMode = InferenceMode.HISTORICAL_EXPLORATORY
     inference_qualification: InferenceQualificationState = (
         InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
     )
+    execution_status: ExecutionStatus = ExecutionStatus.COMPLETED_UNQUALIFIED_HISTORICAL_EXPLORATORY
+    inference_failure_reason: str | None = None
     qualified_significance_available: Literal[False] = False
     estimator_limitations: tuple[str, ...] = ESTIMATOR_LIMITATIONS
     idiffir_version: str
@@ -360,6 +395,16 @@ class ResultArtifactManifest(BaseModel):
     exons_table: TableArtifactRef
     coverage_table: TableArtifactRef
     junctions_table: TableArtifactRef
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _validate_schema_version(cls, value: object) -> str:
+        if value != ARTIFACT_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported artifact schema_version {value!r}; expected "
+                f"'{ARTIFACT_SCHEMA_VERSION}' (pre-release breaking qualification schema change)."
+            )
+        return ARTIFACT_SCHEMA_VERSION
 
     @field_validator("annotation_sha256")
     @classmethod
@@ -812,7 +857,6 @@ def _build_ir_event_rows(
                     "gene_std_error": float(gene.serr) if gene.serr else None,
                     "gene_norm_f1": float(gene.f1Norm),
                     "gene_norm_f2": float(gene.f2Norm),
-                    "significant": significant,
                     "historical_threshold_crossed": significant,
                     "inference_qualification": qualification.value,
                     "scientifically_qualified_significant": None,
@@ -915,7 +959,6 @@ def _build_se_event_rows(
                     "gene_std_error": float(gene.serr) if gene.serr else None,
                     "gene_norm_f1": float(gene.f1Norm),
                     "gene_norm_f2": float(gene.f2Norm),
-                    "significant": significant,
                     "historical_threshold_crossed": significant,
                     "inference_qualification": qualification.value,
                     "scientifically_qualified_significant": None,
@@ -1075,7 +1118,6 @@ _EVENTS_SCHEMA: dict[str, pl.DataType] = {
     "gene_std_error": pl.Float64(),
     "gene_norm_f1": pl.Float64(),
     "gene_norm_f2": pl.Float64(),
-    "significant": pl.Boolean(),
     "historical_threshold_crossed": pl.Boolean(),
     "inference_qualification": pl.String(),
     "scientifically_qualified_significant": pl.Boolean(),
@@ -1092,7 +1134,6 @@ _EVENTS_REQUIRED_NON_NULL: tuple[str, ...] = (
     "known_retained",
     "status",
     "status_reason",
-    "significant",
     "historical_threshold_crossed",
     "inference_qualification",
 )
@@ -1315,6 +1356,8 @@ def write_result_artifacts(
     config: IDiffIRRunConfig,
     preflight: BamPreflightSummary,
     artifact_dir: Path,
+    execution_status: ExecutionStatus | None = None,
+    inference_failure_reason: str | None = None,
 ) -> Path:
     """Stage, validate, and publish versioned Parquet tables and ``manifest.json``.
 
@@ -1353,7 +1396,7 @@ def write_result_artifacts(
     unassessable_count = sum(
         1 for row in event_rows if row["status"] == EventStatus.UNASSESSABLE.value
     )
-    sig_count = sum(1 for row in event_rows if bool(row["significant"]))
+    crossed_count = sum(1 for row in event_rows if bool(row["historical_threshold_crossed"]))
 
     resolved_assembly, assembly_source = reconcile_assembly_declaration(
         caller_assembly=config.reference_assembly,
@@ -1376,19 +1419,30 @@ def write_result_artifacts(
             jct_df, stage_dir / "junctions.parquet", artifact_dir=stage_dir
         )
 
+        is_all_degenerate = bool(event_rows) and all(
+            row["inference_qualification"]
+            == InferenceQualificationState.UNDEFINED_DEGENERATE_NULL.value
+            for row in event_rows
+        )
         manifest_qual = (
             InferenceQualificationState.UNDEFINED_DEGENERATE_NULL
-            if event_rows
-            and all(
-                row["inference_qualification"]
-                == InferenceQualificationState.UNDEFINED_DEGENERATE_NULL.value
-                for row in event_rows
-            )
+            if is_all_degenerate or execution_status == ExecutionStatus.UNDEFINED_INFERENCE
             else InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
+        )
+        resolved_exec_status = execution_status or (
+            ExecutionStatus.UNDEFINED_INFERENCE
+            if is_all_degenerate
+            else (
+                ExecutionStatus.COMPLETED_HISTORICAL_REPRODUCTION
+                if config.inference_mode == InferenceMode.HISTORICAL_REPRODUCTION
+                else ExecutionStatus.COMPLETED_UNQUALIFIED_HISTORICAL_EXPLORATORY
+            )
         )
         manifest = ResultArtifactManifest(
             inference_mode=config.inference_mode,
             inference_qualification=manifest_qual,
+            execution_status=resolved_exec_status,
+            inference_failure_reason=inference_failure_reason,
             qualified_significance_available=False,
             idiffir_version=iDiffIR.__version__,
             python_version=platform.python_version(),
@@ -1424,8 +1478,7 @@ def write_result_artifacts(
                 tested=tested_count,
                 untested=untested_count,
                 unassessable=unassessable_count,
-                significant=sig_count,
-                historical_threshold_crossed=sig_count,
+                historical_threshold_crossed=crossed_count,
                 scientifically_qualified_significant=0,
             ),
             events_table=events_ref,
@@ -1818,13 +1871,12 @@ def _validate_population_consistency(
 ) -> None:
     valid_statuses = {status.value for status in EventStatus}
     valid_quals = {state.value for state in InferenceQualificationState}
-    tested = untested = unassessable = significant = 0
+    tested = untested = unassessable = crossed = 0
     fdr_level = manifest.parameters.fdrlevel
     cols = [
         "event_id",
         "status",
         "status_reason",
-        "significant",
         "historical_threshold_crossed",
         "inference_qualification",
         "scientifically_qualified_significant",
@@ -1840,7 +1892,6 @@ def _validate_population_consistency(
             ev_id,
             status_raw,
             reason_raw,
-            sig_val,
             hist_crossed,
             qual_raw,
             qual_sig,
@@ -1869,34 +1920,40 @@ def _validate_population_consistency(
                 raise ValueError(
                     f"Tested event '{ev_id}' is missing required statistical measurements."
                 )
-            expected_sig = float(adj_val) < fdr_level
-            if bool(sig_val) != expected_sig:
+            expected_crossed = float(adj_val) < fdr_level
+            if bool(hist_crossed) != expected_crossed:
                 raise ValueError(
-                    f"Tested event '{ev_id}' significant={bool(sig_val)} contradicts "
-                    f"adj_p_value={adj_val} < fdrlevel={fdr_level}."
-                )
-            if bool(hist_crossed) != bool(sig_val):
-                raise ValueError(
-                    f"Event '{ev_id}' historical_threshold_crossed={bool(hist_crossed)} disagrees "
-                    f"with significant={bool(sig_val)}."
+                    f"Tested event '{ev_id}' historical_threshold_crossed={bool(hist_crossed)} "
+                    f"contradicts adj_p_value={adj_val} < fdrlevel={fdr_level}."
                 )
         elif status_s == EventStatus.UNTESTED.value:
             untested += 1
-            if bool(sig_val) or bool(hist_crossed):
-                raise ValueError("Untested event row cannot be marked significant.")
+            if bool(hist_crossed):
+                raise ValueError(
+                    "Untested event row cannot have historical_threshold_crossed=True."
+                )
         else:
             unassessable += 1
-            if bool(sig_val) or bool(hist_crossed):
-                raise ValueError("Unassessable event row cannot be marked significant.")
-        if bool(sig_val):
-            significant += 1
+            if bool(hist_crossed):
+                raise ValueError(
+                    "Unassessable event row cannot have historical_threshold_crossed=True."
+                )
+        if bool(hist_crossed):
+            crossed += 1
+
     pop = manifest.population
-    observed = (events_df.height, tested, untested, unassessable, significant)
-    declared = (pop.total_events, pop.tested, pop.untested, pop.unassessable, pop.significant)
+    observed = (events_df.height, tested, untested, unassessable, crossed)
+    declared = (
+        pop.total_events,
+        pop.tested,
+        pop.untested,
+        pop.unassessable,
+        pop.historical_threshold_crossed,
+    )
     if observed != declared:
         raise ValueError(
-            f"Population summary mismatch: manifest declares (total, tested, untested, "
-            f"unassessable, significant)={declared}, observed={observed}."
+            "Population summary mismatch: manifest declares (total, tested, untested, "
+            f"unassessable, historical_threshold_crossed)={declared}, observed={observed}."
         )
 
 
