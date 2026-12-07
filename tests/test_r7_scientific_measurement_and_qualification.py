@@ -350,14 +350,20 @@ def test_r6_f03_cohort_measurement_reconciles_reference_m5_as_and_provenance(
     assert cohort_ok.min_informative_reads == 1
     assert len(cohort_ok.samples[0].bam_sha256) == 64
 
-    # Absent M5/AS -> name_length_compatible; missing contig preserved as MISSING_EVIDENCE
+    # Absent M5/AS with partial contig coverage -> whole-cohort unresolved, subset
+    # target_contig_identity_evidence=name_length_compatible; missing contig stays MISSING_EVIDENCE
     cohort_partial = measure_cohort_intron_evidence(
         [("s1", b_no_m5), ("s2", b_missing)],
         chrom="chr1",
         intron_start=101,
         intron_end=200,
     )
-    assert cohort_partial.reference_identity_evidence == "name_length_compatible"
+    assert cohort_partial.reference_identity_evidence == "unresolved"
+    assert cohort_partial.reference_identity_scope == "partial_subset_target_contig"
+    assert cohort_partial.target_contig_identity_evidence == "name_length_compatible"
+    assert cohort_partial.target_contig_present_samples == ("s1",)
+    assert cohort_partial.target_contig_missing_samples == ("s2",)
+    assert cohort_partial.header_md5_verified_against_fasta is False
     assert cohort_partial.samples[1].evidence_state == MeasurementEvidenceState.MISSING_EVIDENCE
 
 
@@ -671,8 +677,10 @@ def test_r6_f07_cli_persists_undefined_inference_and_preserves_prior_bundle(
     assert ident_bundle.events.height == 2
     assert ident_bundle.events["p_value"].to_list() == [None, None]
 
-    # 3. Re-running failing single-event CLI against an outdir with an existing valid bundle
-    # MUST preserve the previously accepted bundle byte-for-byte untouched!
+    # 3. Under R8 (R7-F01), re-running any CLI invocation (including a failing single-event
+    # run) against an outdir with existing managed outputs MUST fail closed before any write,
+    # preserving the previously accepted bundle byte-for-byte untouched without writing
+    # undefined_inference_artifacts/ or mutating prior outputs.
     valid_manifest, _, _, _, _ = _build_valid_ir_bundle(tmp_path / "prior_valid")
     prior_outdir = valid_manifest.parent.parent
     prior_hashes = _bundle_hashes(valid_manifest.parent)
@@ -700,7 +708,4 @@ def test_r6_f07_cli_persists_undefined_inference_and_preserves_prior_bundle(
     assert _bundle_hashes(valid_manifest.parent) == prior_hashes
     preserved = load_result_bundle(valid_manifest, verify_hashes=True)
     assert preserved.events.height == 2
-    diag_manifest = prior_outdir / "undefined_inference_artifacts" / "manifest.json"
-    assert diag_manifest.is_file()
-    diag_bundle = load_result_bundle(diag_manifest, verify_hashes=True)
-    assert diag_bundle.manifest.execution_status == "undefined_inference"
+    assert not (prior_outdir / "undefined_inference_artifacts").exists()

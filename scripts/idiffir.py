@@ -41,6 +41,7 @@ from iDiffIR.results import (
     fullTexTableSE,
     summary,
     summarySE,
+    validate_fresh_output_directory,
     write_qualification_notice,
     write_result_artifacts,
     writeAll,
@@ -87,7 +88,10 @@ def build_parser() -> ArgumentParser:
         dest="outdir",
         action="store",
         default="iDiffIR_output",
-        help="output directory path [default: iDiffIR_output]",
+        help=(
+            "fresh or empty single-run output directory path; reuse of directories containing "
+            "managed iDiffIR outputs is refused fail-closed [default: iDiffIR_output]"
+        ),
     )
     parser.add_argument(
         "-k",
@@ -133,7 +137,10 @@ def build_parser() -> ArgumentParser:
         action="store",
         default=0.05,
         type=float,
-        help="FDR significance cutoff [default: 0.05]",
+        help=(
+            "historical exploratory cutoff applied to uncalibrated historical adjusted values "
+            "(not a qualified FDR guarantee) [default: 0.05]"
+        ),
     )
     parser.add_argument(
         "-m",
@@ -142,7 +149,10 @@ def build_parser() -> ArgumentParser:
         choices=["BF", "BH", "QV"],
         type=str,
         default="QV",
-        help="multiple-testing method (BF, BH, QV) [default: QV]",
+        help=(
+            "historical multiple-testing adjustment (BF, BH, QV; historical QV is preserved "
+            "for parity only and remains scientifically unqualified) [default: QV]"
+        ),
     )
     parser.add_argument(
         "-e",
@@ -164,7 +174,10 @@ def build_parser() -> ArgumentParser:
         dest="write_artifacts",
         action="store_false",
         default=True,
-        help="skip writing versioned Parquet/manifest result artifacts",
+        help=(
+            "skip writing schema 2.0.0 Parquet/manifest result artifacts "
+            "(qualification_notice.json is still always written)"
+        ),
     )
     parser.add_argument(
         "--genomespy-spec",
@@ -180,8 +193,9 @@ def build_parser() -> ArgumentParser:
         type=str,
         default=InferenceMode.HISTORICAL_EXPLORATORY.value,
         help=(
-            "explicit inference mode: historical_exploratory (default, unqualified) or "
-            "historical_reproduction (legacy parity reproduction)"
+            "explicit inference mode: historical_exploratory (default; unqualified historical "
+            "estimator, omits legacy discovery lists) or historical_reproduction (explicit "
+            "opt-in legacy parity reproduction emitting legacy discovery lists and LaTeX tables)"
         ),
     )
     parser.add_argument(
@@ -267,13 +281,8 @@ def _persist_undefined_inference_bundle(
     gene_records: Sequence[IntronModel],
     preflight: BamPreflightSummary,
     error: DegenerateNullInferenceError,
-) -> tuple[Path | None, bool]:
-    """Durably persist undefined-inference measurements without clobbering prior valid bundles."""
-    primary_artifact_dir = config.outdir / "artifacts"
-    prior_exists = (primary_artifact_dir / "manifest.json").exists()
-    target_dir = (
-        config.outdir / "undefined_inference_artifacts" if prior_exists else primary_artifact_dir
-    )
+) -> Path | None:
+    """Durably persist undefined-inference diagnostics in the run's fresh output directory."""
     manifest_path: Path | None = None
     if config.write_artifacts or config.export_genomespy_specs:
         manifest_path = write_result_artifacts(
@@ -281,7 +290,7 @@ def _persist_undefined_inference_bundle(
             gene_records=gene_records,
             config=config,
             preflight=preflight,
-            artifact_dir=target_dir,
+            artifact_dir=config.outdir / "artifacts",
             execution_status=ExecutionStatus.UNDEFINED_INFERENCE,
             inference_failure_reason=str(error),
         )
@@ -298,7 +307,7 @@ def _persist_undefined_inference_bundle(
             artifacts_manifest_path=str(manifest_path) if manifest_path is not None else None,
         ),
     )
-    return manifest_path, prior_exists
+    return manifest_path
 
 
 def _run_analysis(
@@ -343,17 +352,14 @@ def _run_analysis(
                 fullTexTableSE(summary_dict_se, lists_dir)
             writeAllSE(se_records, a_vals, lists_dir)
     except DegenerateNullInferenceError as deg_exc:
-        diag_manifest, preserved_prior = _persist_undefined_inference_bundle(
+        diag_manifest = _persist_undefined_inference_bundle(
             config=config,
             catalog=catalog,
             gene_records=gene_records,
             preflight=preflight,
             error=deg_exc,
         )
-        prior_msg = " Existing accepted artifacts preserved untouched." if preserved_prior else ""
-        sys.stderr.write(
-            f"[iDiffIR:undefined_inference] {deg_exc} manifest={diag_manifest}.{prior_msg}\n"
-        )
+        sys.stderr.write(f"[iDiffIR:undefined_inference] {deg_exc} manifest={diag_manifest}.\n")
         return diag_manifest, 2
 
     manifest_path: Path | None = None
@@ -428,15 +434,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             except ValueError as exc:
                 sys.exit(f"Invalid BAM input: {exc}")
 
-            if config.outdir.is_symlink():
-                sys.exit(
-                    f"Unsafe output directory: refusing to write inside symlink '{config.outdir}'."
-                )
-            if (config.outdir / "lists").is_symlink():
-                sys.exit(
-                    "Unsafe output directory: refusing to write inside symlink "
-                    f"'{config.outdir / 'lists'}'."
-                )
+            try:
+                validate_fresh_output_directory(config.outdir)
+            except ValueError as exc:
+                sys.exit(str(exc))
             (config.outdir / "lists").mkdir(parents=True, exist_ok=True)
             writeStatus("Loading models", config.verbose)
             catalog = load_annotations(

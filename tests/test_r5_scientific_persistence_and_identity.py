@@ -370,11 +370,20 @@ def test_r4_f01_cli_rejects_symlinks_for_gene_clusters_all_introns_and_all_ses(
         extract_bam_depths(fixture.factor1_bam, depths_link)
     assert list(depths_ext.iterdir()) == []
 
-    # 6. Authorized ordinary file overwrite succeeds cleanly
+    # 6. Authorized ordinary file overwrite succeeds via safe_write_text, while CLI
+    #    enforces the R8 single-run output-directory contract (fresh/empty dirs succeed,
+    #    pre-populated managed lists/ directories are rejected fail-closed).
+    from iDiffIR.results import safe_write_text
+
+    ordinary_dir = tmp_path / "ordinary_overwrite_dir"
+    ordinary_dir.mkdir()
+    ordinary_file = ordinary_dir / "note.txt"
+    ordinary_file.write_text("old_content\n", encoding="utf-8")
+    safe_write_text(ordinary_file, "new_content\n", base_dir=ordinary_dir)
+    assert ordinary_file.read_text(encoding="utf-8") == "new_content\n"
+
     normal_out = tmp_path / "normal_out"
-    (normal_out / "lists").mkdir(parents=True)
-    (normal_out / "lists" / "allIntrons.txt").write_text("old_content\n", encoding="utf-8")
-    (normal_out / "lists" / "geneClusters.txt").write_text("old_clusters\n", encoding="utf-8")
+    normal_out.mkdir()
     cp_ok = subprocess.run(
         [
             sys.executable,

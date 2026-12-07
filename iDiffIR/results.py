@@ -107,6 +107,69 @@ class ExecutionStatus(StrEnum):
     UNDEFINED_INFERENCE = "undefined_inference"
 
 
+_COMPLETED_STATUS_TO_MODE: dict[ExecutionStatus, InferenceMode] = {
+    ExecutionStatus.COMPLETED_UNQUALIFIED_HISTORICAL_EXPLORATORY: (
+        InferenceMode.HISTORICAL_EXPLORATORY
+    ),
+    ExecutionStatus.COMPLETED_HISTORICAL_REPRODUCTION: InferenceMode.HISTORICAL_REPRODUCTION,
+}
+
+
+def _validate_execution_state_contract(
+    *,
+    inference_mode: InferenceMode,
+    execution_status: ExecutionStatus,
+    inference_qualification: InferenceQualificationState,
+    inference_failure_reason: str | None,
+    qualified_significance_available: bool,
+    context_label: str,
+) -> None:
+    """Enforce consistent mode, execution status, qualification, and failure-reason invariants."""
+    if (
+        not qualified_significance_available
+        and inference_qualification == InferenceQualificationState.SCIENTIFICALLY_QUALIFIED
+    ):
+        raise ValueError(
+            f"{context_label} cannot declare inference_qualification='scientifically_qualified' "
+            "when qualified_significance_available is False."
+        )
+
+    expected_mode = _COMPLETED_STATUS_TO_MODE.get(execution_status)
+    if expected_mode is not None:
+        if inference_mode != expected_mode:
+            raise ValueError(
+                f"{context_label} execution_status='{execution_status.value}' requires "
+                f"inference_mode='{expected_mode.value}', got '{inference_mode.value}'."
+            )
+        if (
+            inference_qualification
+            != InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
+        ):
+            raise ValueError(
+                f"{context_label} execution_status='{execution_status.value}' requires "
+                "inference_qualification='unqualified_historical_exploratory', "
+                f"got '{inference_qualification.value}'."
+            )
+        if inference_failure_reason is not None:
+            raise ValueError(
+                f"{context_label} completed execution cannot carry non-null "
+                f"inference_failure_reason={inference_failure_reason!r}."
+            )
+        return
+
+    if inference_qualification != InferenceQualificationState.UNDEFINED_DEGENERATE_NULL:
+        raise ValueError(
+            f"{context_label} execution_status='undefined_inference' requires "
+            "inference_qualification='undefined_degenerate_null', "
+            f"got '{inference_qualification.value}'."
+        )
+    if inference_failure_reason is None or not inference_failure_reason.strip():
+        raise ValueError(
+            f"{context_label} execution_status='undefined_inference' requires a non-empty "
+            "inference_failure_reason."
+        )
+
+
 class QualificationNotice(BaseModel):
     """Standalone machine-readable qualification notice written even under ``--no-artifacts``."""
 
@@ -126,6 +189,18 @@ class QualificationNotice(BaseModel):
     artifacts_manifest_path: str | None = None
     estimator_limitations: tuple[str, ...] = ESTIMATOR_LIMITATIONS
 
+    @model_validator(mode="after")
+    def _validate_notice_state(self) -> QualificationNotice:
+        _validate_execution_state_contract(
+            inference_mode=self.inference_mode,
+            execution_status=self.execution_status,
+            inference_qualification=self.inference_qualification,
+            inference_failure_reason=self.inference_failure_reason,
+            qualified_significance_available=self.qualified_significance_available,
+            context_label="QualificationNotice",
+        )
+        return self
+
 
 def write_qualification_notice(
     outdir: Path,
@@ -138,6 +213,86 @@ def write_qualification_notice(
         notice.model_dump_json(indent=2) + "\n",
         base_dir=outdir,
     )
+
+
+MANAGED_OUTPUT_SUBDIRS: tuple[str, ...] = (
+    "artifacts",
+    "undefined_inference_artifacts",
+    "genomespy",
+    "lists",
+    ".idiffir_cache",
+)
+MANAGED_OUTPUT_FILES: tuple[str, ...] = (
+    "qualification_notice.json",
+    "manifest.json",
+)
+MANAGED_LIST_FILES: frozenset[str] = frozenset(
+    {
+        "allIntrons.txt",
+        "allSEs.txt",
+        "allDIRGenes.txt",
+        "upDIRGenes.txt",
+        "downDIRGenes.txt",
+        "allDIRs.txt",
+        "upDIRs.txt",
+        "downDIRs.txt",
+        "geneClusters.txt",
+    }
+)
+
+
+def _is_managed_top_level_entry(entry: Path) -> str | None:
+    name = entry.name
+    if name in MANAGED_OUTPUT_SUBDIRS:
+        return f"{name}/" if entry.is_dir() else name
+    if (
+        name in MANAGED_OUTPUT_FILES
+        or name in MANAGED_LIST_FILES
+        or name.endswith((".genomespy.json", ".parquet"))
+        or name.startswith("dirTable")
+    ):
+        return name
+    return None
+
+
+def validate_fresh_output_directory(outdir: Path) -> None:
+    """Enforce the bounded single-run output-directory contract before any writes.
+
+    Fresh non-existent directories and genuinely empty preexisting directories
+    are accepted. Any symlink output directory or directory already containing
+    managed iDiffIR outputs (lists, artifacts, GenomeSpy exports, qualification
+    notices, or undefined-inference bundles) is rejected fail-closed before any
+    filesystem mutation occurs.
+    """
+    if outdir.is_symlink():
+        raise ValueError(f"Unsafe output directory: refusing to write inside symlink '{outdir}'.")
+    if not outdir.exists():
+        return
+    if not outdir.is_dir():
+        raise ValueError(
+            f"Output path '{outdir}' already exists and is not a directory. "
+            "Select a fresh or empty output directory."
+        )
+
+    for managed_name in (*MANAGED_OUTPUT_SUBDIRS, *MANAGED_OUTPUT_FILES):
+        candidate = outdir / managed_name
+        if candidate.is_symlink():
+            raise ValueError(
+                f"Unsafe output directory: refusing to write inside symlink '{candidate}'."
+            )
+
+    found = [
+        label
+        for entry in outdir.iterdir()
+        if (label := _is_managed_top_level_entry(entry)) is not None
+    ]
+    if found:
+        listed = ", ".join(sorted(set(found)))
+        raise ValueError(
+            f"Output directory reuse refused: '{outdir}' already contains managed iDiffIR "
+            f"outputs ({listed}). Each analysis run requires a fresh or empty output directory "
+            "to prevent mixing outputs across generations; choose a new -o/--output-dir."
+        )
 
 
 def _validate_hex_sha256(value: str, *, field_name: str) -> str:
@@ -315,7 +470,7 @@ class PopulationSummary(BaseModel):
     untested: int = Field(ge=0)
     unassessable: int = Field(ge=0)
     historical_threshold_crossed: int = Field(ge=0)
-    scientifically_qualified_significant: int = Field(default=0, ge=0)
+    scientifically_qualified_significant: int = Field(ge=0)
 
     @model_validator(mode="after")
     def _validate_counts(self) -> PopulationSummary:
@@ -367,23 +522,19 @@ class ResultArtifactManifest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    schema_version: Literal["2.0.0"] = ARTIFACT_SCHEMA_VERSION
-    estimator_version: str = ESTIMATOR_VERSION
-    inference_mode: InferenceMode = InferenceMode.HISTORICAL_EXPLORATORY
-    inference_qualification: InferenceQualificationState = (
-        InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
-    )
-    execution_status: ExecutionStatus = ExecutionStatus.COMPLETED_UNQUALIFIED_HISTORICAL_EXPLORATORY
+    schema_version: Literal["2.0.0"]
+    estimator_version: str = Field(min_length=1)
+    inference_mode: InferenceMode
+    inference_qualification: InferenceQualificationState
+    execution_status: ExecutionStatus
     inference_failure_reason: str | None = None
-    qualified_significance_available: Literal[False] = False
-    estimator_limitations: tuple[str, ...] = ESTIMATOR_LIMITATIONS
+    qualified_significance_available: Literal[False]
+    estimator_limitations: tuple[str, ...]
     idiffir_version: str
     python_version: str
     created_at_utc: str
     event_type: EventType
-    coordinate_system: Literal[CoordinateSystem.ONE_BASED_CLOSED] = (
-        CoordinateSystem.ONE_BASED_CLOSED
-    )
+    coordinate_system: Literal[CoordinateSystem.ONE_BASED_CLOSED]
     reference: ReferenceIdentity
     annotation_path: str = Field(min_length=1)
     annotation_sha256: str = Field(min_length=64, max_length=64)
@@ -435,14 +586,14 @@ class ResultArtifactManifest(BaseModel):
                 f"Manifest event_type '{self.event_type.value}' conflicts with "
                 f"parameters.event '{self.parameters.event.value}'."
             )
-        if (
-            not self.qualified_significance_available
-            and self.inference_qualification == InferenceQualificationState.SCIENTIFICALLY_QUALIFIED
-        ):
-            raise ValueError(
-                "Manifest cannot declare inference_qualification='scientifically_qualified' "
-                "when qualified_significance_available is False."
-            )
+        _validate_execution_state_contract(
+            inference_mode=self.inference_mode,
+            execution_status=self.execution_status,
+            inference_qualification=self.inference_qualification,
+            inference_failure_reason=self.inference_failure_reason,
+            qualified_significance_available=self.qualified_significance_available,
+            context_label="Manifest",
+        )
         if (
             not self.qualified_significance_available
             and self.population.scientifically_qualified_significant != 0
@@ -451,6 +602,23 @@ class ResultArtifactManifest(BaseModel):
                 "Manifest cannot report nonzero scientifically_qualified_significant "
                 "when qualified_significance_available is False."
             )
+        if self.execution_status == ExecutionStatus.UNDEFINED_INFERENCE:
+            if self.population.tested != 0:
+                raise ValueError(
+                    "Manifest execution_status='undefined_inference' cannot report "
+                    f"population.tested={self.population.tested} (must be 0)."
+                )
+            if self.population.historical_threshold_crossed != 0:
+                raise ValueError(
+                    "Manifest execution_status='undefined_inference' cannot report "
+                    "population.historical_threshold_crossed="
+                    f"{self.population.historical_threshold_crossed} (must be 0)."
+                )
+            if self.population.unassessable < 1:
+                raise ValueError(
+                    "Manifest execution_status='undefined_inference' requires at least one "
+                    "unassessable degenerate-null event (population.unassessable >= 1)."
+                )
         return self
 
 
@@ -1419,31 +1587,34 @@ def write_result_artifacts(
             jct_df, stage_dir / "junctions.parquet", artifact_dir=stage_dir
         )
 
-        is_all_degenerate = bool(event_rows) and all(
+        has_degenerate_null = any(
             row["inference_qualification"]
             == InferenceQualificationState.UNDEFINED_DEGENERATE_NULL.value
             for row in event_rows
         )
-        manifest_qual = (
-            InferenceQualificationState.UNDEFINED_DEGENERATE_NULL
-            if is_all_degenerate or execution_status == ExecutionStatus.UNDEFINED_INFERENCE
-            else InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
-        )
         resolved_exec_status = execution_status or (
             ExecutionStatus.UNDEFINED_INFERENCE
-            if is_all_degenerate
+            if has_degenerate_null
             else (
                 ExecutionStatus.COMPLETED_HISTORICAL_REPRODUCTION
                 if config.inference_mode == InferenceMode.HISTORICAL_REPRODUCTION
                 else ExecutionStatus.COMPLETED_UNQUALIFIED_HISTORICAL_EXPLORATORY
             )
         )
+        manifest_qual = (
+            InferenceQualificationState.UNDEFINED_DEGENERATE_NULL
+            if resolved_exec_status == ExecutionStatus.UNDEFINED_INFERENCE
+            else InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
+        )
         manifest = ResultArtifactManifest(
+            schema_version=ARTIFACT_SCHEMA_VERSION,
+            estimator_version=ESTIMATOR_VERSION,
             inference_mode=config.inference_mode,
             inference_qualification=manifest_qual,
             execution_status=resolved_exec_status,
             inference_failure_reason=inference_failure_reason,
             qualified_significance_available=False,
+            estimator_limitations=ESTIMATOR_LIMITATIONS,
             idiffir_version=iDiffIR.__version__,
             python_version=platform.python_version(),
             created_at_utc=datetime.now(UTC).isoformat(),
@@ -1824,6 +1995,51 @@ def _validate_exons_and_events(
     return gene_chrom_map
 
 
+def _validate_tested_row_qualification(
+    manifest: ResultArtifactManifest,
+    ev_id: str,
+    reason_s: str,
+    qual_s: str,
+) -> None:
+    if manifest.execution_status == ExecutionStatus.UNDEFINED_INFERENCE:
+        raise ValueError(
+            f"Tested event '{ev_id}' is forbidden under execution_status='undefined_inference'."
+        )
+    if reason_s == "degenerate_zero_variance_null":
+        raise ValueError(
+            f"Tested event '{ev_id}' cannot carry status_reason='degenerate_zero_variance_null'."
+        )
+    if qual_s != InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY.value:
+        raise ValueError(
+            f"Tested historical event '{ev_id}' has unexpected qualification '{qual_s}'."
+        )
+
+
+def _validate_unassessable_row_qualification(
+    manifest: ResultArtifactManifest,
+    ev_id: str,
+    reason_s: str,
+    qual_s: str,
+) -> None:
+    if reason_s == "degenerate_zero_variance_null":
+        if qual_s != InferenceQualificationState.UNDEFINED_DEGENERATE_NULL.value:
+            raise ValueError(
+                f"Degenerate-null event '{ev_id}' must declare "
+                "inference_qualification='undefined_degenerate_null'."
+            )
+        if manifest.execution_status != ExecutionStatus.UNDEFINED_INFERENCE:
+            raise ValueError(
+                f"Degenerate-null event '{ev_id}' is incompatible with "
+                f"execution_status='{manifest.execution_status.value}'."
+            )
+        return
+    if qual_s != InferenceQualificationState.UNASSESSABLE.value:
+        raise ValueError(
+            f"Non-degenerate unassessable event '{ev_id}' (reason='{reason_s}') must declare "
+            f"inference_qualification='unassessable', got '{qual_s}'."
+        )
+
+
 def _validate_event_qualification_row(
     *,
     manifest: ResultArtifactManifest,
@@ -1847,21 +2063,49 @@ def _validate_event_qualification_row(
                 f"Event '{ev_id}' cannot claim 'scientifically_qualified' "
                 "while qualified_significance_available is False."
             )
-    if (
-        status_s == EventStatus.TESTED.value
-        and qual_s != InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY.value
-    ):
+    if status_s == EventStatus.TESTED.value:
+        _validate_tested_row_qualification(manifest, ev_id, reason_s, qual_s)
+    elif status_s == EventStatus.UNTESTED.value:
+        if qual_s != InferenceQualificationState.UNASSESSABLE.value:
+            raise ValueError(
+                f"Untested event '{ev_id}' must declare inference_qualification='unassessable', "
+                f"got '{qual_s}'."
+            )
+    else:
+        _validate_unassessable_row_qualification(manifest, ev_id, reason_s, qual_s)
+
+
+def _validate_non_tested_stat_fields(
+    *,
+    ev_id: str,
+    status_label: str,
+    hist_crossed: bool,
+    stat_values: tuple[object, ...],
+) -> None:
+    if hist_crossed:
+        raise ValueError(f"{status_label} event row cannot have historical_threshold_crossed=True.")
+    if any(v is not None for v in stat_values):
         raise ValueError(
-            f"Tested historical event '{ev_id}' has unexpected qualification '{qual_s}'."
+            f"{status_label} event '{ev_id}' must have null p_value, adj_p_value, z_score, "
+            "and best_pseudocount_a."
         )
-    if (
-        status_s == EventStatus.UNASSESSABLE.value
-        and reason_s == "degenerate_zero_variance_null"
-        and qual_s != InferenceQualificationState.UNDEFINED_DEGENERATE_NULL.value
-    ):
+
+
+def _validate_degenerate_null_population(
+    manifest: ResultArtifactManifest,
+    degenerate_null: int,
+) -> None:
+    if manifest.execution_status == ExecutionStatus.UNDEFINED_INFERENCE:
+        if degenerate_null < 1:
+            raise ValueError(
+                "Manifest execution_status='undefined_inference' requires at least one event "
+                "with inference_qualification='undefined_degenerate_null'."
+            )
+        return
+    if degenerate_null > 0:
         raise ValueError(
-            f"Degenerate-null event '{ev_id}' must declare "
-            "inference_qualification='undefined_degenerate_null'."
+            f"Completed execution_status='{manifest.execution_status.value}' cannot contain "
+            f"{degenerate_null} event(s) with inference_qualification='undefined_degenerate_null'."
         )
 
 
@@ -1871,7 +2115,7 @@ def _validate_population_consistency(
 ) -> None:
     valid_statuses = {status.value for status in EventStatus}
     valid_quals = {state.value for state in InferenceQualificationState}
-    tested = untested = unassessable = crossed = 0
+    tested = untested = unassessable = crossed = degenerate_null = 0
     fdr_level = manifest.parameters.fdrlevel
     cols = [
         "event_id",
@@ -1902,44 +2146,57 @@ def _validate_population_consistency(
             exp_val,
             best_a,
         ) = row
-        status_s, reason_s, qual_s = str(status_raw), str(reason_raw), str(qual_raw)
+        ev_s, status_s, reason_s, qual_s = (
+            str(ev_id),
+            str(status_raw),
+            str(reason_raw),
+            str(qual_raw),
+        )
         if status_s not in valid_statuses:
             raise ValueError(f"Invalid event status '{status_s}' in events table.")
         _validate_event_qualification_row(
             manifest=manifest,
-            ev_id=str(ev_id),
+            ev_id=ev_s,
             status_s=status_s,
             reason_s=reason_s,
             qual_s=qual_s,
             qual_sig=qual_sig,
             valid_quals=valid_quals,
         )
+        crossed_flag = bool(hist_crossed)
         if status_s == EventStatus.TESTED.value:
             tested += 1
             if any(v is None for v in (p_val, adj_val, z_val, fc_val, exp_val, best_a)):
                 raise ValueError(
-                    f"Tested event '{ev_id}' is missing required statistical measurements."
+                    f"Tested event '{ev_s}' is missing required statistical measurements."
                 )
-            expected_crossed = float(adj_val) < fdr_level
-            if bool(hist_crossed) != expected_crossed:
+            if crossed_flag != (float(adj_val) < fdr_level):
                 raise ValueError(
-                    f"Tested event '{ev_id}' historical_threshold_crossed={bool(hist_crossed)} "
+                    f"Tested event '{ev_s}' historical_threshold_crossed={crossed_flag} "
                     f"contradicts adj_p_value={adj_val} < fdrlevel={fdr_level}."
                 )
         elif status_s == EventStatus.UNTESTED.value:
             untested += 1
-            if bool(hist_crossed):
-                raise ValueError(
-                    "Untested event row cannot have historical_threshold_crossed=True."
-                )
+            _validate_non_tested_stat_fields(
+                ev_id=ev_s,
+                status_label="Untested",
+                hist_crossed=crossed_flag,
+                stat_values=(p_val, adj_val, z_val, best_a),
+            )
         else:
             unassessable += 1
-            if bool(hist_crossed):
-                raise ValueError(
-                    "Unassessable event row cannot have historical_threshold_crossed=True."
-                )
-        if bool(hist_crossed):
+            _validate_non_tested_stat_fields(
+                ev_id=ev_s,
+                status_label="Unassessable",
+                hist_crossed=crossed_flag,
+                stat_values=(p_val, adj_val, z_val, best_a),
+            )
+            if qual_s == InferenceQualificationState.UNDEFINED_DEGENERATE_NULL.value:
+                degenerate_null += 1
+        if crossed_flag:
             crossed += 1
+
+    _validate_degenerate_null_population(manifest, degenerate_null)
 
     pop = manifest.population
     observed = (events_df.height, tested, untested, unassessable, crossed)

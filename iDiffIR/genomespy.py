@@ -137,11 +137,15 @@ def _events_track(
         g_start, g_end = to_genomespy_interval(int(row["event_start"]), int(row["event_end"]))
         status = str(row["status"])
         hist_crossed = bool(row["historical_threshold_crossed"])
-        category = (
-            "historical_threshold_crossed_unqualified"
-            if hist_crossed
-            else ("historical_below_threshold_unqualified" if status == "tested" else status)
-        )
+        inf_qual = str(row["inference_qualification"])
+        if hist_crossed:
+            category = "historical_threshold_crossed_unqualified"
+        elif status == "tested":
+            category = "historical_below_threshold_unqualified"
+        elif inf_qual == "undefined_degenerate_null":
+            category = "undefined_degenerate_null"
+        else:
+            category = status
         event_records.append(
             {
                 "event_id": str(row["event_id"]),
@@ -189,8 +193,9 @@ def _events_track(
                         "historical_below_threshold_unqualified",
                         "untested",
                         "unassessable",
+                        "undefined_degenerate_null",
                     ],
-                    "range": ["#dc2626", "#2563eb", "#9ca3af", "#d97706"],
+                    "range": ["#dc2626", "#2563eb", "#9ca3af", "#d97706", "#7c3aed"],
                 },
             },
         },
@@ -325,6 +330,7 @@ def build_locus_genomespy_spec_from_bundle(
     qual_status = "available" if manifest.qualified_significance_available else "unavailable"
     limitation_note = (
         f"inference_mode={manifest.inference_mode.value} | "
+        f"execution_status={manifest.execution_status.value} | "
         f"qualification={manifest.inference_qualification.value} | "
         f"qualified_significance={qual_status} | "
         f"historical_limitations={len(manifest.estimator_limitations)}"

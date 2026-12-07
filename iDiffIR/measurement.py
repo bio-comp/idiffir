@@ -45,6 +45,11 @@ from iDiffIR.BamfileIO import (
 
 CountUnit = Literal["read", "fragment"]
 DepthUnit = Literal["read_base", "fragment_base"]
+ReferenceIdentityScope = Literal[
+    "all_samples_target_contig",
+    "partial_subset_target_contig",
+    "no_samples_target_contig",
+]
 ObsKey = tuple[str | None, str]
 
 _ENFORCED_BAM_POLICY_FIELDS: tuple[str, ...] = (
@@ -194,6 +199,7 @@ class SampleIntronEvidence(BaseModel):
     min_informative_reads: int = Field(ge=0)
     contig_metadata: ContigReferenceMetadata | None
     reference_identity_evidence: ReferenceIdentityEvidenceLevel
+    header_md5_verified_against_fasta: Literal[False] = False
     evidence_state: MeasurementEvidenceState
     excision_state: MeasurementEvidenceState
     informative_observations: int | None
@@ -214,7 +220,17 @@ class SampleIntronEvidence(BaseModel):
 
 
 class CohortIntronEvidence(BaseModel):
-    """Independent per-sample intron evidence with reconciled cohort reference provenance."""
+    """Independent per-sample intron evidence with reconciled cohort reference provenance.
+
+    ``reference_identity_evidence`` reflects whole-cohort target-contig identity and
+    is ``"unresolved"`` whenever any sample omits the target contig. Subset-level
+    evidence over samples declaring ``chrom`` is reported separately via
+    ``target_contig_identity_evidence``, ``reference_identity_scope``,
+    ``target_contig_present_samples``, and ``target_contig_missing_samples``.
+    Matching BAM header ``@SQ M5`` digests indicate header-level digest concordance
+    only and do NOT constitute independent FASTA sequence verification
+    (``header_md5_verified_against_fasta=False``).
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -226,6 +242,11 @@ class CohortIntronEvidence(BaseModel):
     min_boundary_anchor: int = Field(ge=1)
     min_informative_reads: int = Field(ge=0)
     reference_identity_evidence: ReferenceIdentityEvidenceLevel
+    reference_identity_scope: ReferenceIdentityScope
+    target_contig_identity_evidence: ReferenceIdentityEvidenceLevel
+    target_contig_present_samples: tuple[str, ...]
+    target_contig_missing_samples: tuple[str, ...]
+    header_md5_verified_against_fasta: Literal[False] = False
     header_assembly: str | None
     reconciled_contig_metadata: ContigReferenceMetadata | None
     policy: ReadEligibilityPolicy
@@ -704,8 +725,22 @@ def _reconcile_cohort_reference(
     sample_headers: list[tuple[str, dict[str, ContigReferenceMetadata]]],
     *,
     chrom: str,
-) -> tuple[ContigReferenceMetadata | None, ReferenceIdentityEvidenceLevel, str | None]:
-    present_for_chrom = [(label, meta) for label, meta in sample_headers if chrom in meta]
+) -> tuple[
+    ContigReferenceMetadata | None,
+    ReferenceIdentityEvidenceLevel,
+    ReferenceIdentityScope,
+    ReferenceIdentityEvidenceLevel,
+    tuple[str, ...],
+    tuple[str, ...],
+    str | None,
+]:
+    """Reconcile all pairwise shared contigs across the cohort and report truthful scope.
+
+    Delegates pairwise ``LN``/``M5``/``AS`` conflict checking across all sample pairs
+    to :func:`reconcile_contig_dictionaries` regardless of whether a universal contig
+    intersection exists. Missing target contigs remain distinct from reference
+    incompatibility and prevent overclaiming whole-cohort sequence identity.
+    """
     all_assemblies = {
         meta.assembly
         for _, header in sample_headers
@@ -718,24 +753,46 @@ def _reconcile_cohort_reference(
             f"{sorted(all_assemblies)}."
         )
 
-    common_contigs = (
-        sorted(set.intersection(*(set(header.keys()) for _, header in sample_headers)))
-        if sample_headers
-        else []
-    )
-    if common_contigs:
-        reconcile_contig_dictionaries(sample_headers, target_contigs=common_contigs)
+    present_ids = tuple(label for label, meta in sample_headers if chrom in meta)
+    missing_ids = tuple(label for label, meta in sample_headers if chrom not in meta)
 
-    if not present_for_chrom:
-        header_asm = next(iter(all_assemblies)) if all_assemblies else None
-        return None, "unresolved", header_asm
-
-    reconciled_map, id_evidence, chrom_asm = reconcile_contig_dictionaries(
-        present_for_chrom,
+    reconciled_map, target_evidence, chrom_asm = reconcile_contig_dictionaries(
+        sample_headers,
         target_contigs=[chrom],
     )
     header_asm = chrom_asm or (next(iter(all_assemblies)) if all_assemblies else None)
-    return reconciled_map[chrom], id_evidence, header_asm
+
+    if not present_ids:
+        return (
+            None,
+            "unresolved",
+            "no_samples_target_contig",
+            "unresolved",
+            present_ids,
+            missing_ids,
+            header_asm,
+        )
+
+    if missing_ids:
+        return (
+            reconciled_map[chrom],
+            "unresolved",
+            "partial_subset_target_contig",
+            target_evidence,
+            present_ids,
+            missing_ids,
+            header_asm,
+        )
+
+    return (
+        reconciled_map[chrom],
+        target_evidence,
+        "all_samples_target_contig",
+        target_evidence,
+        present_ids,
+        missing_ids,
+        header_asm,
+    )
 
 
 def measure_cohort_intron_evidence(
@@ -772,9 +829,15 @@ def measure_cohort_intron_evidence(
                 (sample_id, extract_alignment_contig_metadata(stream, source_label=str(path_obj)))
             )
 
-    reconciled_meta, id_evidence, header_asm = _reconcile_cohort_reference(
-        sample_headers, chrom=chrom
-    )
+    (
+        reconciled_meta,
+        id_evidence,
+        id_scope,
+        target_id_evidence,
+        present_samples,
+        missing_samples,
+        header_asm,
+    ) = _reconcile_cohort_reference(sample_headers, chrom=chrom)
     header_by_id = dict(sample_headers)
     measured: list[SampleIntronEvidence] = []
     for sample_id, bam_path in sample_alignments:
@@ -805,6 +868,11 @@ def measure_cohort_intron_evidence(
         min_boundary_anchor=min_boundary_anchor,
         min_informative_reads=min_informative_reads,
         reference_identity_evidence=id_evidence,
+        reference_identity_scope=id_scope,
+        target_contig_identity_evidence=target_id_evidence,
+        target_contig_present_samples=present_samples,
+        target_contig_missing_samples=missing_samples,
+        header_md5_verified_against_fasta=False,
         header_assembly=header_asm,
         reconciled_contig_metadata=reconciled_meta,
         policy=policy,
