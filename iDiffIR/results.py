@@ -470,7 +470,7 @@ class PopulationSummary(BaseModel):
     untested: int = Field(ge=0)
     unassessable: int = Field(ge=0)
     historical_threshold_crossed: int = Field(ge=0)
-    scientifically_qualified_significant: int = Field(ge=0)
+    scientifically_qualified_significant: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _validate_counts(self) -> PopulationSummary:
@@ -1606,13 +1606,24 @@ def write_result_artifacts(
             if resolved_exec_status == ExecutionStatus.UNDEFINED_INFERENCE
             else InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
         )
+        resolved_failure_reason = inference_failure_reason
+        if (
+            resolved_exec_status == ExecutionStatus.UNDEFINED_INFERENCE
+            and execution_status is None
+            and resolved_failure_reason is None
+            and has_degenerate_null
+        ):
+            resolved_failure_reason = (
+                "degenerate_zero_variance_null: zero-variance historical statistic "
+                "population prevented Z-score standardization."
+            )
         manifest = ResultArtifactManifest(
             schema_version=ARTIFACT_SCHEMA_VERSION,
             estimator_version=ESTIMATOR_VERSION,
             inference_mode=config.inference_mode,
             inference_qualification=manifest_qual,
             execution_status=resolved_exec_status,
-            inference_failure_reason=inference_failure_reason,
+            inference_failure_reason=resolved_failure_reason,
             qualified_significance_available=False,
             estimator_limitations=ESTIMATOR_LIMITATIONS,
             idiffir_version=iDiffIR.__version__,
