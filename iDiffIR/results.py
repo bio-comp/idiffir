@@ -48,17 +48,24 @@ from iDiffIR.annotation import (
 )
 from iDiffIR.BamfileIO import BamPreflightSummary, SampleBamPreflight, getDepthsFromBamfiles
 from iDiffIR.config import (
+    TESTED_ASSESSMENT_REASONS,
+    UNASSESSABLE_ASSESSMENT_REASONS,
+    UNTESTED_ASSESSMENT_REASONS,
+    AssessmentReason,
     EventType,
     IDiffIRRunConfig,
     InferenceMode,
     MultipleTestMethod,
+    reject_bool_krange,
     reject_bool_numeric,
     validate_coverage_value,
     validate_dexp_thresh_value,
+    validate_factorlabels_value,
     validate_fdrlevel_value,
     validate_krange_value,
     validate_procs_value,
 )
+from iDiffIR.config import EventStatus as EventStatus
 from iDiffIR.IntronModel import ExonModel, IntronModel
 
 ARTIFACT_SCHEMA_VERSION: Literal["2.0.0"] = "2.0.0"
@@ -77,44 +84,12 @@ ESTIMATOR_LIMITATIONS: tuple[str, ...] = (
 )
 
 SUPPORTED_ESTIMATOR_VERSIONS: frozenset[str] = frozenset({ESTIMATOR_VERSION})
-_REQUIRED_HISTORICAL_LIMITATION_CODES: tuple[str, ...] = (
-    "SCI-01",
-    "SCI-02",
-    "SCI-03",
-    "SCI-04",
-    "SCI-05",
-)
-_TESTED_REASONS: frozenset[str] = frozenset({"tested"})
-_UNTESTED_REASONS: frozenset[str] = frozenset(
-    {
-        "below_coverage_threshold",
-        "no_eligible_introns",
-        "no_eligible_se_events",
-    }
-)
-_UNASSESSABLE_REASONS: frozenset[str] = frozenset(
-    {
-        "chrom_not_in_valid_bams",
-        "gene_no_introns",
-        "gene_no_se_events",
-        "zero_condition_expression",
-        "invalid_flanking_span",
-        "empty_se_span",
-        "degenerate_zero_variance_null",
-        "not_run",
-    }
-)
+_TESTED_REASONS: frozenset[str] = TESTED_ASSESSMENT_REASONS
+_UNTESTED_REASONS: frozenset[str] = UNTESTED_ASSESSMENT_REASONS
+_UNASSESSABLE_REASONS: frozenset[str] = UNASSESSABLE_ASSESSMENT_REASONS
 _VALID_STRANDS: frozenset[str] = frozenset({"+", "-", "."})
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]")
 ConditionId = Literal["factor1", "factor2"]
-
-
-class EventStatus(StrEnum):
-    """Explicit event assessment state preserving the complete candidate population."""
-
-    TESTED = "tested"
-    UNTESTED = "untested"
-    UNASSESSABLE = "unassessable"
 
 
 class InferenceQualificationState(StrEnum):
@@ -203,7 +178,12 @@ def _validate_estimator_contract(
     estimator_limitations: tuple[str, ...],
     context_label: str,
 ) -> None:
-    """Reject unknown estimator identities and missing required scientific limitations."""
+    """Reject unknown estimator identities and omitted mandatory historical disclosures.
+
+    Requires every authoritative disclosure in :data:`ESTIMATOR_LIMITATIONS` verbatim
+    for ``historical_v0.4`` (preventing collapsed ID-only strings, omissions, or
+    replacements) while permitting additional non-empty truthful disclosures.
+    """
     if estimator_version not in SUPPORTED_ESTIMATOR_VERSIONS:
         raise ValueError(
             f"{context_label} declares unsupported estimator_version {estimator_version!r}; "
@@ -214,16 +194,20 @@ def _validate_estimator_contract(
             f"{context_label} must declare non-empty estimator_limitations for "
             f"estimator_version='{estimator_version}'."
         )
+    if len(set(estimator_limitations)) != len(estimator_limitations):
+        raise ValueError(
+            f"{context_label} estimator_limitations must not contain duplicate entries."
+        )
     if estimator_version == ESTIMATOR_VERSION:
-        missing_codes = [
-            code
-            for code in _REQUIRED_HISTORICAL_LIMITATION_CODES
-            if not any(code in entry for entry in estimator_limitations)
+        observed = set(estimator_limitations)
+        missing_disclosures = [
+            required for required in ESTIMATOR_LIMITATIONS if required not in observed
         ]
-        if missing_codes:
+        if missing_disclosures:
             raise ValueError(
                 f"{context_label} estimator_limitations for '{estimator_version}' is missing "
-                f"required limitation disclosures: {missing_codes}."
+                f"{len(missing_disclosures)} mandatory authoritative disclosure(s): "
+                f"{[d.split(':', 1)[0] for d in missing_disclosures]}."
             )
 
 
@@ -654,12 +638,15 @@ class RunParametersSnapshot(BaseModel):
     def _reject_bool_procs(cls, value: object) -> object:
         return reject_bool_numeric(value, field_name="procs")
 
+    @field_validator("krange", mode="before")
+    @classmethod
+    def _reject_bool_krange(cls, value: object) -> object:
+        return reject_bool_krange(value)
+
     @field_validator("factorlabels")
     @classmethod
     def _validate_factorlabels(cls, value: tuple[str, str]) -> tuple[str, str]:
-        if not value[0].strip() or not value[1].strip():
-            raise ValueError("factorlabels must contain two non-empty labels.")
-        return value
+        return validate_factorlabels_value(value)
 
     @model_validator(mode="after")
     def _validate_params(self) -> RunParametersSnapshot:
@@ -669,6 +656,32 @@ class RunParametersSnapshot(BaseModel):
         validate_procs_value(self.procs)
         validate_fdrlevel_value(self.fdrlevel)
         return self
+
+
+def _validate_manifest_samples(
+    samples: tuple[SampleProvenance, ...],
+    factorlabels: tuple[str, str],
+) -> None:
+    if not samples:
+        raise ValueError("Manifest must declare at least one sample.")
+    sample_ids = [s.sample_id for s in samples]
+    if len(sample_ids) != len(set(sample_ids)):
+        raise ValueError(f"Duplicate sample_id values in manifest: {sample_ids}.")
+    cond_reps = [(s.condition_id, s.replicate_index) for s in samples]
+    if len(cond_reps) != len(set(cond_reps)):
+        raise ValueError(f"Duplicate (condition_id, replicate_index) entries: {cond_reps}.")
+    expected_labels: dict[ConditionId, str] = {
+        "factor1": factorlabels[0],
+        "factor2": factorlabels[1],
+    }
+    for sample in samples:
+        expected_label = expected_labels[sample.condition_id]
+        if sample.condition_label != expected_label:
+            raise ValueError(
+                f"Sample '{sample.sample_id}' ({sample.condition_id}) condition_label "
+                f"'{sample.condition_label}' conflicts with parameters.factorlabels "
+                f"'{expected_label}'."
+            )
 
 
 class ResultArtifactManifest(BaseModel):
@@ -723,14 +736,7 @@ class ResultArtifactManifest(BaseModel):
                 "Manifest reference.coordinate_system must be '1-based-closed', "
                 f"got '{self.reference.coordinate_system.value}'."
             )
-        if not self.samples:
-            raise ValueError("Manifest must declare at least one sample.")
-        sample_ids = [s.sample_id for s in self.samples]
-        if len(sample_ids) != len(set(sample_ids)):
-            raise ValueError(f"Duplicate sample_id values in manifest: {sample_ids}.")
-        cond_reps = [(s.condition_id, s.replicate_index) for s in self.samples]
-        if len(cond_reps) != len(set(cond_reps)):
-            raise ValueError(f"Duplicate (condition_id, replicate_index) entries: {cond_reps}.")
+        _validate_manifest_samples(self.samples, self.parameters.factorlabels)
         if not self.reference.contigs:
             raise ValueError(
                 "Manifest reference.contigs must declare authoritative contig lengths."
@@ -1138,7 +1144,7 @@ def _build_ir_event_rows(
                 exp_val = gene.IRexp[idx]
                 significant = adj_p_val < fdr_level
                 qualification = InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
-            elif reason == "degenerate_zero_variance_null":
+            elif reason == AssessmentReason.DEGENERATE_ZERO_VARIANCE_NULL:
                 stat_vec = gene.IRstat[idx] if idx < len(gene.IRstat) else None
                 stat_val = float(stat_vec[0]) if stat_vec else None
                 fc_val = gene.IRfc[idx] if idx < len(gene.IRfc) else None
@@ -1241,7 +1247,7 @@ def _build_se_event_rows(
                 exp_val = gene.SEexp[idx]
                 significant = adj_p_val < fdr_level
                 qualification = InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY
-            elif reason == "degenerate_zero_variance_null":
+            elif reason == AssessmentReason.DEGENERATE_ZERO_VARIANCE_NULL:
                 stat_vec = gene.SEstat[idx] if idx < len(gene.SEstat) else None
                 stat_val = float(stat_vec[0]) if stat_vec else None
                 fc_val = gene.SEfc[idx] if idx < len(gene.SEfc) else None
@@ -1336,32 +1342,59 @@ def _run_length_encode_depths(
     return rows
 
 
+def _operational_entry_identity(path: Path) -> Path:
+    """Normalize ancestor directory symlinks without dereferencing the BAM filename itself."""
+    abs_path = Path(os.path.abspath(path))
+    return abs_path.parent.resolve() / abs_path.name
+
+
+@dataclass(frozen=True)
+class _BoundSampleSource:
+    """Bound sample provenance paired with validated operational & canonical BAM paths."""
+
+    provenance: SampleProvenance
+    operational_path: Path
+    canonical_path: Path
+
+
 def _collect_coverage_and_junction_rows(
     gene_records: Sequence[IntronModel],
     config: IDiffIRRunConfig,
     valid_chroms: frozenset[str],
-    samples: Sequence[SampleProvenance],
+    bound_samples: Sequence[_BoundSampleSource],
     contig_lengths: dict[str, int],
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     cov_rows: list[dict[str, object]] = []
     jct_rows: list[dict[str, object]] = []
-    f1_samples = [s for s in samples if s.condition_id == "factor1"]
-    f2_samples = [s for s in samples if s.condition_id == "factor2"]
-    f1_paths = tuple(Path(s.bam_path) for s in f1_samples)
-    f2_paths = tuple(Path(s.bam_path) for s in f2_samples)
+    f1_bound = [b for b in bound_samples if b.provenance.condition_id == "factor1"]
+    f2_bound = [b for b in bound_samples if b.provenance.condition_id == "factor2"]
+    f1_samples = [b.provenance for b in f1_bound]
+    f2_samples = [b.provenance for b in f2_bound]
+    f1_op_paths = tuple(b.operational_path for b in f1_bound)
+    f2_op_paths = tuple(b.operational_path for b in f2_bound)
+
     if (
-        tuple(Path(p).resolve() for p in config.factor1bamfiles) != f1_paths
-        or tuple(Path(p).resolve() for p in config.factor2bamfiles) != f2_paths
+        tuple(_operational_entry_identity(Path(p)) for p in config.factor1bamfiles)
+        != tuple(_operational_entry_identity(p) for p in f1_op_paths)
+        or tuple(_operational_entry_identity(Path(p)) for p in config.factor2bamfiles)
+        != tuple(_operational_entry_identity(p) for p in f2_op_paths)
+        or tuple(Path(p).resolve() for p in config.factor1bamfiles)
+        != tuple(b.canonical_path for b in f1_bound)
+        or tuple(Path(p).resolve() for p in config.factor2bamfiles)
+        != tuple(b.canonical_path for b in f2_bound)
     ):
         raise ValueError(
-            "Config BAM paths do not match bound SampleProvenance paths during coverage collection."
+            "Config BAM paths do not match bound operational/canonical sample sources during "
+            "coverage collection."
         )
 
     for gene in gene_records:
         if gene.chrom not in valid_chroms:
             continue
         contig_len = contig_lengths[gene.chrom]
-        f1_depths, f2_depths, f1_juncs, f2_juncs = getDepthsFromBamfiles(gene, f1_paths, f2_paths)
+        f1_depths, f2_depths, f1_juncs, f2_juncs = getDepthsFromBamfiles(
+            gene, f1_op_paths, f2_op_paths
+        )
         for rep_idx, sample in enumerate(f1_samples):
             cov_rows.extend(_run_length_encode_depths(gene, sample, f1_depths[rep_idx].tolist()))
             for (rel_s, rel_e), count in sorted(f1_juncs[rep_idx].items()):
@@ -1546,14 +1579,17 @@ def _bind_factor_samples(
     config_paths: Sequence[Path],
     preflight_samples: Sequence[SampleBamPreflight],
     preflight_norms: Sequence[float],
-) -> list[SampleProvenance]:
-    """Bind ordered config BAM paths to preflight sample identities and SHA-256 digests.
+) -> list[_BoundSampleSource]:
+    """Bind ordered config BAM paths to preflight identities while preserving indexed access.
 
-    Verifies sample counts, factor assignment, replicate ordering, exact resolved path
-    identity, and current on-disk SHA-256 correspondence against preflight metadata
-    before combining provenance with alignment-derived coverage/junction evidence.
-    This binds configuration and preflight alignment sources; it does not claim to
-    authenticate externally fabricated in-memory gene-record statistics.
+    Separates canonical target identity (``Path.resolve()``) from the operational
+    alignment path validated during preflight so staged symlink BAMs with adjacent
+    ``.bai`` indexes retain indexed access during coverage/junction extraction.
+    Verifies sample counts, factor assignment, replicate ordering, operational entry
+    identity (preventing alias bypass), canonical target identity, and live on-disk
+    SHA-256 correspondence against preflight metadata. Assumes input BAM files and
+    indexes remain stable on disk between preflight validation and artifact emission;
+    does not claim to authenticate externally fabricated in-memory gene records.
     """
     if len(config_paths) != len(preflight_samples) or len(config_paths) != len(preflight_norms):
         raise ValueError(
@@ -1561,35 +1597,49 @@ def _bind_factor_samples(
             f"preflight declares {len(preflight_samples)} sample(s) and "
             f"{len(preflight_norms)} norm factor(s)."
         )
-    bound: list[SampleProvenance] = []
+    bound: list[_BoundSampleSource] = []
     for rep_idx, (cfg_path, sample, norm) in enumerate(
         zip(config_paths, preflight_samples, preflight_norms, strict=True), start=1
     ):
-        cfg_resolved = Path(cfg_path).resolve()
-        pre_resolved = Path(sample.path).resolve()
-        if cfg_resolved != pre_resolved:
+        cfg_op = Path(os.path.abspath(cfg_path))
+        pre_op = Path(os.path.abspath(sample.path))
+        cfg_entry = _operational_entry_identity(cfg_op)
+        pre_entry = _operational_entry_identity(pre_op)
+        cfg_canonical = cfg_op.resolve()
+        pre_canonical = pre_op.resolve()
+        if cfg_canonical != pre_canonical:
             raise ValueError(
-                f"Sample identity mismatch for {factor_id}_rep{rep_idx}: config path "
-                f"'{cfg_resolved}' does not match preflight path '{pre_resolved}'."
+                f"Sample identity mismatch for {factor_id}_rep{rep_idx}: config target "
+                f"'{cfg_canonical}' does not match preflight target '{pre_canonical}'."
             )
-        if not cfg_resolved.is_file():
-            raise ValueError(f"Sample BAM missing for {factor_id}_rep{rep_idx}: '{cfg_resolved}'.")
-        observed_sha = compute_file_sha256(cfg_resolved)
+        if cfg_entry != pre_entry:
+            raise ValueError(
+                f"Sample operational path mismatch for {factor_id}_rep{rep_idx}: config path "
+                f"'{cfg_entry}' does not match preflight path '{pre_entry}' "
+                "(path aliases cannot substitute for validated indexed BAM inputs)."
+            )
+        if not cfg_op.is_file():
+            raise ValueError(f"Sample BAM missing for {factor_id}_rep{rep_idx}: '{cfg_op}'.")
+        observed_sha = compute_file_sha256(cfg_op)
         if observed_sha != sample.sha256:
             raise ValueError(
                 f"Sample SHA-256 fingerprint mismatch for {factor_id}_rep{rep_idx} "
-                f"('{cfg_resolved}'): observed '{observed_sha}' != preflight '{sample.sha256}'."
+                f"('{cfg_op}'): observed '{observed_sha}' != preflight '{sample.sha256}'."
             )
         bound.append(
-            SampleProvenance(
-                sample_id=f"{factor_id}_rep{rep_idx}",
-                condition_id=factor_id,
-                condition_label=condition_label,
-                replicate_index=rep_idx,
-                bam_path=str(pre_resolved),
-                bam_sha256=sample.sha256,
-                mapped_reads=sample.mapped_reads,
-                library_norm_factor=norm,
+            _BoundSampleSource(
+                provenance=SampleProvenance(
+                    sample_id=f"{factor_id}_rep{rep_idx}",
+                    condition_id=factor_id,
+                    condition_label=condition_label,
+                    replicate_index=rep_idx,
+                    bam_path=str(pre_entry),
+                    bam_sha256=sample.sha256,
+                    mapped_reads=sample.mapped_reads,
+                    library_norm_factor=norm,
+                ),
+                operational_path=pre_op,
+                canonical_path=pre_canonical,
             )
         )
     return bound
@@ -1598,7 +1648,7 @@ def _bind_factor_samples(
 def _build_sample_provenance(
     config: IDiffIRRunConfig,
     preflight: BamPreflightSummary,
-) -> list[SampleProvenance]:
+) -> list[_BoundSampleSource]:
     f1 = _bind_factor_samples(
         factor_id="factor1",
         condition_label=config.factorlabels[0],
@@ -1745,7 +1795,8 @@ def write_result_artifacts(
         ensure_safe_output_target(artifact_dir / filename, base_dir=artifact_dir)
 
     a_vals = list(range(config.krange[0], config.krange[1] + 1))
-    samples = _build_sample_provenance(config, preflight)
+    bound_samples = _build_sample_provenance(config, preflight)
+    samples = [item.provenance for item in bound_samples]
 
     if config.event == EventType.SE:
         se_records = [rec for rec in gene_records if isinstance(rec, ExonModel)]
@@ -1755,7 +1806,7 @@ def write_result_artifacts(
 
     exon_rows = _build_exon_rows(catalog)
     cov_rows, jct_rows = _collect_coverage_and_junction_rows(
-        gene_records, config, preflight.valid_chroms, samples, preflight.contig_lengths
+        gene_records, config, preflight.valid_chroms, bound_samples, preflight.contig_lengths
     )
 
     events_df = _build_dataframe(event_rows, _EVENTS_SCHEMA)

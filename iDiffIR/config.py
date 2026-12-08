@@ -43,6 +43,70 @@ class InferenceMode(StrEnum):
     HISTORICAL_REPRODUCTION = "historical_reproduction"
 
 
+class EventStatus(StrEnum):
+    """Explicit event assessment state preserving the complete candidate population."""
+
+    TESTED = "tested"
+    UNTESTED = "untested"
+    UNASSESSABLE = "unassessable"
+
+
+class AssessmentReason(StrEnum):
+    """Authoritative finite inventory of event/gene assessment reasons shared by Stat & results."""
+
+    TESTED = "tested"
+    ANTISENSE_GENE_OVERLAP = "antisense_gene_overlap"
+    BELOW_COVERAGE_THRESHOLD = "below_coverage_threshold"
+    ASYMMETRIC_DE_COVERAGE_FILTER = "asymmetric_de_coverage_filter"
+    ASYMMETRIC_DE_BOUNDARY_FILTER = "asymmetric_de_boundary_filter"
+    DIFFERENTIAL_GENE_EXPRESSION_EXCEEDED = "differential_gene_expression_exceeded"
+    NO_ELIGIBLE_INTRONS = "no_eligible_introns"
+    NO_ELIGIBLE_SE_EVENTS = "no_eligible_se_events"
+    CHROM_NOT_IN_VALID_BAMS = "chrom_not_in_valid_bams"
+    GENE_NO_INTRONS = "gene_no_introns"
+    GENE_NO_SE_EVENTS = "gene_no_se_events"
+    ZERO_CONDITION_EXPRESSION = "zero_condition_expression"
+    INVALID_FLANKING_SPAN = "invalid_flanking_span"
+    EMPTY_SE_SPAN = "empty_se_span"
+    DEGENERATE_ZERO_VARIANCE_NULL = "degenerate_zero_variance_null"
+    NOT_RUN = "not_run"
+
+
+ASSESSMENT_REASON_TO_STATUS: dict[AssessmentReason, EventStatus] = {
+    AssessmentReason.TESTED: EventStatus.TESTED,
+    AssessmentReason.ANTISENSE_GENE_OVERLAP: EventStatus.UNTESTED,
+    AssessmentReason.BELOW_COVERAGE_THRESHOLD: EventStatus.UNTESTED,
+    AssessmentReason.ASYMMETRIC_DE_COVERAGE_FILTER: EventStatus.UNTESTED,
+    AssessmentReason.ASYMMETRIC_DE_BOUNDARY_FILTER: EventStatus.UNTESTED,
+    AssessmentReason.DIFFERENTIAL_GENE_EXPRESSION_EXCEEDED: EventStatus.UNTESTED,
+    AssessmentReason.NO_ELIGIBLE_INTRONS: EventStatus.UNTESTED,
+    AssessmentReason.NO_ELIGIBLE_SE_EVENTS: EventStatus.UNTESTED,
+    AssessmentReason.CHROM_NOT_IN_VALID_BAMS: EventStatus.UNASSESSABLE,
+    AssessmentReason.GENE_NO_INTRONS: EventStatus.UNASSESSABLE,
+    AssessmentReason.GENE_NO_SE_EVENTS: EventStatus.UNASSESSABLE,
+    AssessmentReason.ZERO_CONDITION_EXPRESSION: EventStatus.UNASSESSABLE,
+    AssessmentReason.INVALID_FLANKING_SPAN: EventStatus.UNASSESSABLE,
+    AssessmentReason.EMPTY_SE_SPAN: EventStatus.UNASSESSABLE,
+    AssessmentReason.DEGENERATE_ZERO_VARIANCE_NULL: EventStatus.UNASSESSABLE,
+    AssessmentReason.NOT_RUN: EventStatus.UNASSESSABLE,
+}
+TESTED_ASSESSMENT_REASONS: frozenset[str] = frozenset(
+    reason.value
+    for reason, status in ASSESSMENT_REASON_TO_STATUS.items()
+    if status == EventStatus.TESTED
+)
+UNTESTED_ASSESSMENT_REASONS: frozenset[str] = frozenset(
+    reason.value
+    for reason, status in ASSESSMENT_REASON_TO_STATUS.items()
+    if status == EventStatus.UNTESTED
+)
+UNASSESSABLE_ASSESSMENT_REASONS: frozenset[str] = frozenset(
+    reason.value
+    for reason, status in ASSESSMENT_REASON_TO_STATUS.items()
+    if status == EventStatus.UNASSESSABLE
+)
+
+
 DEFAULT_SCRUB_PATTERNS: tuple[str, ...] = (
     "token",
     "secret",
@@ -97,12 +161,28 @@ def validate_procs_value(value: int) -> int:
     return value
 
 
+def reject_bool_krange(value: object) -> object:
+    """Reject boolean pseudocount exponents in ``krange`` before Pydantic int coercion."""
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, bool):
+                raise ValueError("'krange' entries must be integers, not bool")
+    return value
+
+
 def validate_krange_value(value: tuple[int, int]) -> tuple[int, int]:
     """Validate pseudocount exponent range ``kmin <= kmax``."""
     if isinstance(value[0], bool) or isinstance(value[1], bool):
         raise ValueError("'krange' entries must be integers, not bool")
     if value[0] > value[1]:
         raise ValueError("krange start must be <= krange end")
+    return value
+
+
+def validate_factorlabels_value(value: tuple[str, str]) -> tuple[str, str]:
+    """Validate that both condition display labels are non-empty strings."""
+    if not value[0].strip() or not value[1].strip():
+        raise ValueError("factorlabels must contain two non-empty labels.")
     return value
 
 
@@ -176,10 +256,20 @@ class IDiffIRRunConfig(BaseModel):
     def _validate_procs(cls, value: int) -> int:
         return validate_procs_value(value)
 
+    @field_validator("krange", mode="before")
+    @classmethod
+    def _reject_bool_for_krange(cls, value: object) -> object:
+        return reject_bool_krange(value)
+
     @field_validator("krange")
     @classmethod
     def _validate_krange(cls, value: tuple[int, int]) -> tuple[int, int]:
         return validate_krange_value(value)
+
+    @field_validator("factorlabels")
+    @classmethod
+    def _validate_factorlabels(cls, value: tuple[str, str]) -> tuple[str, str]:
+        return validate_factorlabels_value(value)
 
     @field_validator("genemodel")
     @classmethod

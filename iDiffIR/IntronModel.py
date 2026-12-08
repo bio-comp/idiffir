@@ -30,6 +30,7 @@ from iDiffIR.annotation import (
     ensure_safe_output_target,
     safe_write_text,
 )
+from iDiffIR.config import AssessmentReason
 from iDiffIR.splice_core.graph import GeneSpliceGraph, Span, build_gene_splice_graph
 
 SETriplet = tuple[Span, Span, Span]
@@ -68,7 +69,7 @@ class IntronModel:
     geneExp: float = 0.0
     minGene: float = 1.0
     IRGTested: bool = False
-    ir_gene_status_reason: str = "not_run"
+    ir_gene_status_reason: str = AssessmentReason.NOT_RUN
     ir_event_status_reasons: list[str] = field(default_factory=list)
     IRexp: list[float | None] = field(default_factory=list)
     IRfc: list[float | None] = field(default_factory=list)
@@ -114,7 +115,7 @@ class ExonModel(IntronModel):
 
     flavorDict: dict[str, list[SETriplet]] = field(default_factory=dict)
     SEGTested: bool = False
-    se_gene_status_reason: str = "not_run"
+    se_gene_status_reason: str = AssessmentReason.NOT_RUN
     se_event_status_reasons: list[str] = field(default_factory=list)
     SEexp: list[float | None] = field(default_factory=list)
     SEfc: list[float | None] = field(default_factory=list)

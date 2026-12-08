@@ -28,6 +28,7 @@ from scipy.stats import gmean
 from scipy.stats import norm as sNorm
 
 from iDiffIR.BamfileIO import DepthArray, JunctionCounts, getDepthsFromBamfiles
+from iDiffIR.config import AssessmentReason
 from iDiffIR.execution import execute_tasks
 from iDiffIR.IntronModel import ExonModel, IntronModel
 from iDiffIR.multi_test import bh, bonferroni, qvalues
@@ -55,8 +56,8 @@ class StatNamespace(Protocol):
 class _IRGeneWorkerOutcome:
     gene_id: str
     tested: bool
-    gene_status_reason: str
-    event_status_reasons: list[str]
+    gene_status_reason: AssessmentReason
+    event_status_reasons: list[AssessmentReason]
     serr: float = 0.0
     f1_norm: float = 1.0
     f2_norm: float = 1.0
@@ -77,8 +78,8 @@ class _IRGeneWorkerOutcome:
 class _SEGeneWorkerOutcome:
     gene_id: str
     tested: bool
-    gene_status_reason: str
-    event_status_reasons: list[str]
+    gene_status_reason: AssessmentReason
+    event_status_reasons: list[AssessmentReason]
     serr: float = 0.0
     f1_norm: float = 1.0
     f2_norm: float = 1.0
@@ -94,7 +95,7 @@ class _SEGeneWorkerOutcome:
 @dataclass(frozen=True)
 class _SingleIntronEval:
     tested: bool
-    reason: str
+    reason: AssessmentReason
     ir_exp: float | None
     ir_fc: float | None
     ir_stat: list[float] | None
@@ -107,7 +108,7 @@ class _SingleIntronEval:
 @dataclass(frozen=True)
 class _SingleSEEval:
     tested: bool
-    reason: str
+    reason: AssessmentReason
     se_exp: float | None
     se_fc: float | None
     se_stat: list[float] | None
@@ -141,7 +142,7 @@ def _evaluate_intron_event(
     if s + 1 >= e or ls + 1 >= le or rs + 1 >= re:
         return _SingleIntronEval(
             tested=False,
-            reason="invalid_flanking_span",
+            reason=AssessmentReason.INVALID_FLANKING_SPAN,
             ir_exp=None,
             ir_fc=None,
             ir_stat=None,
@@ -244,7 +245,7 @@ def _evaluate_intron_event(
     ir_stat = [((numer[i] - denom[i]) * length_weight) / cos_sum for i in range(len(numer))]
     return _SingleIntronEval(
         tested=True,
-        reason="tested",
+        reason=AssessmentReason.TESTED,
         ir_exp=ir_exp,
         ir_fc=ir_fc,
         ir_stat=ir_stat,
@@ -263,19 +264,19 @@ def _check_ir_eligibility(
     f1_int_r: FloatArray,
     f2_int_r: FloatArray,
     coverage_thresh: float,
-) -> tuple[bool, str]:
+) -> tuple[bool, AssessmentReason]:
     for ov_start, ov_end in gene.overlap:
         if min(ov_end, er) - max(sr, ov_start) > 0.25 * (er - sr + 1):
-            return False, "antisense_gene_overlap"
+            return False, AssessmentReason.ANTISENSE_GENE_OVERLAP
     f1_cov = float(numpy.sum(f1_int_r >= 1)) / float(len(f1_int_r))
     f2_cov = float(numpy.sum(f2_int_r >= 1)) / float(len(f2_int_r))
     if max(f1_cov, f2_cov) < coverage_thresh:
-        return False, "below_coverage_threshold"
+        return False, AssessmentReason.BELOW_COVERAGE_THRESHOLD
     if gene.f1Norm < gene.f2Norm and f2_cov < f1_cov:
-        return False, "asymmetric_de_coverage_filter"
+        return False, AssessmentReason.ASYMMETRIC_DE_COVERAGE_FILTER
     if gene.f2Norm < gene.f1Norm and f1_cov < f2_cov:
-        return False, "asymmetric_de_coverage_filter"
-    return True, "tested"
+        return False, AssessmentReason.ASYMMETRIC_DE_COVERAGE_FILTER
+    return True, AssessmentReason.TESTED
 
 
 def _compute_single_gene_ir(
@@ -291,13 +292,13 @@ def _compute_single_gene_ir(
     a_vals = range(nspace.krange[0], nspace.krange[1] + 1)
 
     if len(gene.introns) == 0:
-        return _IRGeneWorkerOutcome(gene.gid, False, "gene_no_introns", [])
+        return _IRGeneWorkerOutcome(gene.gid, False, AssessmentReason.GENE_NO_INTRONS, [])
     if float(numpy.sum(f1_depths.mean(0))) == 0.0 or float(numpy.sum(f2_depths.mean(0))) == 0.0:
         return _IRGeneWorkerOutcome(
             gene.gid,
             False,
-            "zero_condition_expression",
-            ["zero_condition_expression"] * len(gene.introns),
+            AssessmentReason.ZERO_CONDITION_EXPRESSION,
+            [AssessmentReason.ZERO_CONDITION_EXPRESSION] * len(gene.introns),
         )
 
     serr, f1_norm, f2_norm, f1_exp, f2_exp, f1_expr, f2_expr, _fc = computeSE(
@@ -307,8 +308,8 @@ def _compute_single_gene_ir(
         return _IRGeneWorkerOutcome(
             gene.gid,
             False,
-            "differential_gene_expression_exceeded",
-            ["differential_gene_expression_exceeded"] * len(gene.introns),
+            AssessmentReason.DIFFERENTIAL_GENE_EXPRESSION_EXCEEDED,
+            [AssessmentReason.DIFFERENTIAL_GENE_EXPRESSION_EXCEEDED] * len(gene.introns),
             serr=serr,
             f1_norm=f1_norm,
             f2_norm=f2_norm,
@@ -348,7 +349,9 @@ def _compute_single_gene_ir(
     return _IRGeneWorkerOutcome(
         gene_id=gene.gid,
         tested=any_tested,
-        gene_status_reason="tested" if any_tested else "no_eligible_introns",
+        gene_status_reason=(
+            AssessmentReason.TESTED if any_tested else AssessmentReason.NO_ELIGIBLE_INTRONS
+        ),
         event_status_reasons=reasons,
         serr=serr,
         f1_norm=f1_norm,
@@ -384,7 +387,7 @@ def _evaluate_se_event(
     e += 1
     rs, re = right_exon
     if ls + 1 >= le or s + 1 >= e or rs + 1 >= re:
-        return _SingleSEEval(False, "invalid_flanking_span", None, None, None)
+        return _SingleSEEval(False, AssessmentReason.INVALID_FLANKING_SPAN, None, None, None)
 
     f1_se = numpy.array([f1_depths[i][s:e] * f1_lnorm[i] for i in range(len(f1_lnorm))]).mean(0)
     f2_se = numpy.array([f2_depths[i][s:e] * f2_lnorm[i] for i in range(len(f2_lnorm))]).mean(0)
@@ -408,7 +411,7 @@ def _evaluate_se_event(
     )
 
     if len(f1_se) == 0:
-        return _SingleSEEval(False, "empty_se_span", None, None, None)
+        return _SingleSEEval(False, AssessmentReason.EMPTY_SE_SPAN, None, None, None)
 
     f1_se_m = float(numpy.mean(f1_se))
     f2_se_m = float(numpy.mean(f2_se))
@@ -420,20 +423,24 @@ def _evaluate_se_event(
     f2_cov = float(numpy.sum(f2_se_r > 0)) / float(len(f2_se_r))
 
     if f1_cov < coverage_thresh and f2_cov < coverage_thresh:
-        return _SingleSEEval(False, "below_coverage_threshold", None, None, None)
+        return _SingleSEEval(False, AssessmentReason.BELOW_COVERAGE_THRESHOLD, None, None, None)
 
     if gene.f1Norm < gene.f2Norm and (
         max(gene.f1Norm, gene.f2Norm) > dexp_thresh
         or float(numpy.sum(f2_lss > 1)) / float(len(f2_lss)) < 1.0
         or float(numpy.sum(f2_rss > 1)) / float(len(f2_rss)) < 1.0
     ):
-        return _SingleSEEval(False, "asymmetric_de_boundary_filter", None, None, None)
+        return _SingleSEEval(
+            False, AssessmentReason.ASYMMETRIC_DE_BOUNDARY_FILTER, None, None, None
+        )
     if gene.f2Norm < gene.f1Norm and (
         max(gene.f1Norm, gene.f2Norm) > dexp_thresh
         or float(numpy.sum(f1_lss > 1)) / float(len(f1_lss)) < 1.0
         or float(numpy.sum(f1_rss > 1)) / float(len(f1_rss)) < 1.0
     ):
-        return _SingleSEEval(False, "asymmetric_de_boundary_filter", None, None, None)
+        return _SingleSEEval(
+            False, AssessmentReason.ASYMMETRIC_DE_BOUNDARY_FILTER, None, None, None
+        )
 
     numer = [float(numpy.log2(2**a + f1_se_m * gene.f1Norm)) for a in a_vals]
     denom = [float(numpy.log2(2**a + f2_se_m * gene.f2Norm)) for a in a_vals]
@@ -445,7 +452,7 @@ def _evaluate_se_event(
         + float(numpy.log2(f2_se_m * gene.f2Norm + EPS))
     )
     se_stat = [(numer[i] - denom[i]) / gene.serr for i in range(len(numer))]
-    return _SingleSEEval(True, "tested", se_exp, se_fc, se_stat)
+    return _SingleSEEval(True, AssessmentReason.TESTED, se_exp, se_fc, se_stat)
 
 
 def _compute_single_gene_se(
@@ -460,13 +467,13 @@ def _compute_single_gene_se(
     a_vals = range(nspace.krange[0], nspace.krange[1] + 1)
 
     if not se_nodes:
-        return _SEGeneWorkerOutcome(gene.gid, False, "gene_no_se_events", [])
+        return _SEGeneWorkerOutcome(gene.gid, False, AssessmentReason.GENE_NO_SE_EVENTS, [])
     if float(numpy.sum(f1_depths.mean(0))) == 0.0 or float(numpy.sum(f2_depths.mean(0))) == 0.0:
         return _SEGeneWorkerOutcome(
             gene.gid,
             False,
-            "zero_condition_expression",
-            ["zero_condition_expression"] * len(se_nodes),
+            AssessmentReason.ZERO_CONDITION_EXPRESSION,
+            [AssessmentReason.ZERO_CONDITION_EXPRESSION] * len(se_nodes),
         )
 
     f1_depths = f1_depths + 1
@@ -498,7 +505,9 @@ def _compute_single_gene_se(
     return _SEGeneWorkerOutcome(
         gene_id=gene.gid,
         tested=any_tested,
-        gene_status_reason="tested" if any_tested else "no_eligible_se_events",
+        gene_status_reason=(
+            AssessmentReason.TESTED if any_tested else AssessmentReason.NO_ELIGIBLE_SE_EVENTS
+        ),
         event_status_reasons=[item.reason for item in evals],
         serr=serr,
         f1_norm=f1_norm,
@@ -540,7 +549,7 @@ class DegenerateNullInferenceError(ValueError):
         observed_statistic: float,
         mean: float,
         std: float,
-        reason: str = "degenerate_zero_variance_null",
+        reason: str = AssessmentReason.DEGENERATE_ZERO_VARIANCE_NULL,
     ) -> None:
         super().__init__(message)
         self.label = label
@@ -568,7 +577,7 @@ def _mark_degenerate_null_events(
             if not is_tested:
                 continue
             if event_reasons is not None and e_idx < len(event_reasons[g_idx]):
-                event_reasons[g_idx][e_idx] = "degenerate_zero_variance_null"
+                event_reasons[g_idx][e_idx] = AssessmentReason.DEGENERATE_ZERO_VARIANCE_NULL
             flags[e_idx] = False
 
 
@@ -657,7 +666,7 @@ def testIR(geneRecords: Sequence[IntronModel], aVals: Sequence[int], nspace: Sta
         except DegenerateNullInferenceError:
             for gene in tested_genes:
                 gene.IRGTested = False
-                gene.ir_gene_status_reason = "degenerate_zero_variance_null"
+                gene.ir_gene_status_reason = AssessmentReason.DEGENERATE_ZERO_VARIANCE_NULL
             raise
 
 
@@ -686,8 +695,10 @@ def computeIRStatistics(
         outcome = by_gid.get(gene.gid)
         if outcome is None:
             gene.IRGTested = False
-            gene.ir_gene_status_reason = "chrom_not_in_valid_bams"
-            gene.ir_event_status_reasons = ["chrom_not_in_valid_bams"] * len(gene.introns)
+            gene.ir_gene_status_reason = AssessmentReason.CHROM_NOT_IN_VALID_BAMS
+            gene.ir_event_status_reasons = [AssessmentReason.CHROM_NOT_IN_VALID_BAMS] * len(
+                gene.introns
+            )
             continue
 
         gene.serr = outcome.serr
@@ -743,7 +754,7 @@ def testSE(geneRecords: Sequence[ExonModel], aVals: Sequence[int], nspace: StatN
         except DegenerateNullInferenceError:
             for gene in tested_genes:
                 gene.SEGTested = False
-                gene.se_gene_status_reason = "degenerate_zero_variance_null"
+                gene.se_gene_status_reason = AssessmentReason.DEGENERATE_ZERO_VARIANCE_NULL
             raise
 
 
@@ -773,8 +784,8 @@ def computeSEStatistics(
         se_count = len(gene.flavorDict.get("SE", []))
         if outcome is None:
             gene.SEGTested = False
-            gene.se_gene_status_reason = "chrom_not_in_valid_bams"
-            gene.se_event_status_reasons = ["chrom_not_in_valid_bams"] * se_count
+            gene.se_gene_status_reason = AssessmentReason.CHROM_NOT_IN_VALID_BAMS
+            gene.se_event_status_reasons = [AssessmentReason.CHROM_NOT_IN_VALID_BAMS] * se_count
             continue
 
         gene.serr = outcome.serr
