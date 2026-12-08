@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, cast
 
 import polars as pl
 from pydantic import Field, model_validator
@@ -227,6 +227,10 @@ def _support(
     raw: Counter[str] = Counter()
     passing: Counter[str] = Counter()
     specimens: dict[str, set[str]] = defaultdict(set)
+    # A single alignment has one contig and strand, and can support several
+    # disjoint skips. It cannot supply two overlapping skips. Record the raw
+    # skip multiplicity at reference boundaries to bound the eligible population.
+    boundaries: dict[tuple[str, object, object], Counter[int]] = defaultdict(Counter)
     samples = {s.sample_id: s.specimen_id for s in manifest.inputs.samples}
     for row in tables["support"].iter_rows(named=True):
         key, sid = row["event_id"], row["sample_id"]
@@ -242,11 +246,30 @@ def _support(
             raise ValueError("Locus support exceeds eligible alignment count")
         if n <= 0 or not 0 <= p <= n or row["short_anchor"] != n - p:
             raise ValueError("Invalid support arithmetic")
+        locus = candidates[key]
+        delta = boundaries[(sid, locus["contig"], locus["strand"])]
+        delta[cast(int, locus["start0"])] += n
+        delta[cast(int, locus["end0"])] -= n
         raw[key] += n
         passing[key] += p
         if p:
             specimens[key].add(samples[sid])
+    _check_record_budget(manifest, boundaries)
     return raw, passing, specimens
+
+
+def _check_record_budget(
+    manifest: CatalogManifest, boundaries: dict[tuple[str, object, object], Counter[int]]
+) -> None:
+    minimum: Counter[str] = Counter()
+    for (sample_id, _, _), delta in boundaries.items():
+        active = peak = 0
+        for position in sorted(delta):
+            active += delta[position]
+            peak = max(peak, active)
+        minimum[sample_id] += peak
+    if any(n > manifest.record_audit[sid].get("eligible", 0) for sid, n in minimum.items()):
+        raise ValueError("Joint locus support exceeds eligible alignment count")
 
 
 def _verify_rows(manifest: CatalogManifest, tables: Tables) -> None:

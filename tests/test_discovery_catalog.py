@@ -464,3 +464,44 @@ def test_exact_id_sensitivity_and_duplicate_exons(tmp_path: Path) -> None:
     build_catalog(request(tmp_path, data), new)
     _, changed = read_catalog(new)
     assert set(changed["events"]["event_id"]).isdisjoint(events["event_id"])
+
+
+def test_eligible_record_budget_across_strands_and_overlapping_skips(tmp_path: Path) -> None:
+    from iDiffIR.discovery_catalog import catalog_identity
+
+    # First record supplies two distinct skips. The other two supply overlapping
+    # intervals, one on the same strand and one on the opposite strand.
+    data = plan(tmp_path, [(92, "8M20N8M10N8M"), (92, "8M20N8M"), (93, "8M20N8M")])
+    data["policy"]["strand"] = "xs"
+    sample = data["samples"][0]
+    mixed = tmp_path / "mixed.bam"
+    with (
+        pysam.AlignmentFile(str(tmp_path / sample["bam"]), "rb") as src,
+        pysam.AlignmentFile(str(mixed), "wb", template=src) as out,
+    ):
+        for read in src:
+            if read.cigarstring == "8M20N8M" and read.reference_start == 92:
+                read.set_tag("XS", "-", "A")
+            out.write(read)
+    pysam.index(str(mixed))
+    bai = Path(str(mixed) + ".bai")
+    sample.update(
+        bam=mixed.name,
+        bam_sha256=digest(mixed.read_bytes()),
+        index=bai.name,
+        index_sha256=digest(bai.read_bytes()),
+    )
+    product = tmp_path / "catalog"
+    meta = build_catalog(request(tmp_path, data), product)
+    _, frames = read_catalog(product)
+    assert meta.record_audit == {"sample": {"eligible": 3}}
+    assert frames["support"]["raw"].sum() == 4
+    assert frames["events"].select("start0", "end0", "strand").sort(
+        ["start0", "strand"]
+    ).rows() == [(100, 120, "+"), (100, 120, "-"), (101, 121, "+"), (128, 138, "+")]
+    for impossible in (1, 2):
+        changed = meta.model_copy(update={"record_audit": {"sample": {"eligible": impossible}}})
+        sealed = changed.model_copy(update={"catalog_id": catalog_identity(changed)})
+        (product / "manifest.json").write_text(sealed.model_dump_json())
+        with pytest.raises(ValueError, match="Joint locus"):
+            read_catalog(product)
