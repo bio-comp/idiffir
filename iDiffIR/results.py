@@ -1344,7 +1344,7 @@ def _run_length_encode_depths(
 
 def _operational_entry_identity(path: Path) -> Path:
     """Normalize ancestor directory symlinks without dereferencing the BAM filename itself."""
-    abs_path = Path(os.path.abspath(path))
+    abs_path = path.absolute()
     return abs_path.parent.resolve() / abs_path.name
 
 
@@ -1601,8 +1601,8 @@ def _bind_factor_samples(
     for rep_idx, (cfg_path, sample, norm) in enumerate(
         zip(config_paths, preflight_samples, preflight_norms, strict=True), start=1
     ):
-        cfg_op = Path(os.path.abspath(cfg_path))
-        pre_op = Path(os.path.abspath(sample.path))
+        cfg_op = Path(cfg_path).absolute()
+        pre_op = Path(sample.path).absolute()
         cfg_entry = _operational_entry_identity(cfg_op)
         pre_entry = _operational_entry_identity(pre_op)
         cfg_canonical = cfg_op.resolve()
