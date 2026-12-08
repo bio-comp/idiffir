@@ -1,0 +1,26 @@
+iDiffIR — Attribution and Historical License Notice
+===================================================
+
+iDiffIR
+Copyright (C) 2013-2026 Michael Hamilton / Colorado State University
+Distributed under the GNU General Public License v3 (GPLv3); see LICENSE.
+
+Historical Attribution (Archived in Git History)
+------------------------------------------------
+Prior to version 0.4.0 (governance decision IDIR-D-008, Issue #63), iDiffIR
+vendored components of SpliceGrapher under `iDiffIR/SpliceGrapher/`:
+
+- SpliceGrapher: Copyright (C) 2010 Mark F. Rogers / Colorado State University.
+  Originally distributed under the GNU Lesser General Public License v2.1 or
+  later (LGPL-2.1-or-later), with selected source files carrying GPL-2.0-or-later
+  headers.
+- Legacy FASTA utilities previously vendored under
+  `iDiffIR/SpliceGrapher/formats/fasta.py`: Copyright (C) 2003, 2004 by BiRC
+  (Bioinformatics Research Center), GNU GPL v2+.
+
+As of version 0.4.0, the entire `iDiffIR/SpliceGrapher/` source tree, all
+SpliceGrapher runtime imports, and all legacy Matplotlib/SpliceGrapher plotting
+code have been removed from the active iDiffIR package and wheel distribution.
+Historical source, classifier archives, and license texts remain preserved
+immutably in pinned Git history (e.g., master `1336dedd` and pre-removal commit
+`4cf6b109`).

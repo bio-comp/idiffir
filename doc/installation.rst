@@ -2,44 +2,35 @@
 Get iDiffIR
 ============
 
-Required packages
-=================
-The following packages are required for iDiffIR core functions.
+Requirements
+============
 
-- SciPy_ 
-- Pysam_ 
-- matplotlib_ 
-- NumPy_ 
+iDiffIR requires **CPython 3.14** and ``uv`` with locked dependencies managed in
+``pyproject.toml`` and ``uv.lock``.
 
+Core runtime dependencies include:
 
+- ``gffutils`` (GFF3/GTF annotation loading)
+- ``pysam`` (indexed FASTA and SAM/BAM/CRAM alignment access)
+- ``networkx`` (native splice-graph construction)
+- ``numpy``, ``scipy``, ``scikit-learn``, ``skops`` (statistical testing and splice-site SVM models)
+- ``pydantic``, ``pydantic-settings``, ``polars``, ``logfire`` (validated config, Parquet artifacts, non-exporting default observability)
 
+Legacy ``SpliceGrapher`` and ``matplotlib`` dependencies were permanently retired under
+IDIR-D-008 (Issue #63). Visualization uses versioned result artifacts and GenomeSpy 1.3.0
+JSON specifications (shared renderer qualification owned by ``bio-comp/evidiome#56``).
 
-Download
-========
-current release: v0.3.2_
-
-iDiffIR is hosted on bitbucket https://bitbucket.org/comp_bio/idiffir
-
-Install 
+Install
 =======
-.. code-block:: none
 
-		$ tar zxvf iDiffIR_<version>.tgz
-		$ cd iDiffIR_<version>.tgz
-		$ python setup.py install
+.. code-block:: bash
 
-.. note::
+    uv sync --locked
+    uv run --locked idiffir.py --help
 
-   To install in a user directory, use the option:
+For development and verification:
 
-   .. code-block:: none
+.. code-block:: bash
 
-		   --home=/Path/To/Local/Library
-
-      
-
-.. _SciPy: http://www.scipy.org/scipylib/index.html
-.. _Pysam: https://code.google.com/p/pysam/
-.. _matplotlib: http://matplotlib.org/
-.. _NumPy: http://www.numpy.org/
-.. _v0.3.2: _static/iDiffIR_v0.3.2.tgz
+    uv sync --locked --group dev
+    uv run --locked pytest -m "not performance" --cov

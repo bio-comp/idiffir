@@ -1,35 +1,27 @@
+"""Unit tests for BAM input validation across retained iDiffIR modules and scripts."""
+
+from __future__ import annotations
+
 from pathlib import Path
 
-import importlib.util
+import pytest
+
+from iDiffIR.BamfileIO import validate_bam_inputs
+from scripts.get_gene_expression import compute_gene_expression_table
+from scripts.get_intron_expression import compute_intron_expression_table
 
 
-ROOT = Path(__file__).resolve().parents[1]
+@pytest.mark.unit
+def test_missing_bam_paths_fail_explicitly(tmp_path: Path) -> None:
+    missing = tmp_path / "does-not-exist.bam"
+    gff = tmp_path / "model.gff3"
+    gff.write_text("##gff-version 3\n", encoding="utf-8")
 
+    with pytest.raises((FileNotFoundError, OSError)):
+        validate_bam_inputs([missing], [missing])
 
-def load_script_module(module_name: str, relative_path: str):
-    spec = importlib.util.spec_from_file_location(module_name, ROOT / relative_path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(module)
-    return module
+    with pytest.raises(FileNotFoundError):
+        compute_gene_expression_table(gff, [missing], [missing], tmp_path / "g.tsv")
 
-
-def test_validate_bamfiles_missing_paths_return_false(tmp_path: Path):
-    idiffir = load_script_module("script_idiffir", "scripts/idiffir.py")
-    idiffir_plotter = load_script_module("script_idiffir_plotter", "scripts/idiffir_plotter.py")
-    get_intron_expression = load_script_module(
-        "script_get_intron_expression", "scripts/get_intron_expression.py"
-    )
-    get_gene_expression = load_script_module(
-        "script_get_gene_expression", "scripts/get_gene_expression.py"
-    )
-
-    missing = str(tmp_path / "does-not-exist.bam")
-    validators = [
-        idiffir._validateBamfiles,
-        idiffir_plotter._validateBamfiles,
-        get_intron_expression._validateBamfiles,
-        get_gene_expression._validateBamfiles,
-    ]
-    for validator in validators:
-        assert validator([missing]) is False
+    with pytest.raises(FileNotFoundError):
+        compute_intron_expression_table(gff, [missing], [missing], tmp_path / "i.tsv")

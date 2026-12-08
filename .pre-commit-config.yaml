@@ -1,0 +1,23 @@
+default_install_hook_types: [pre-commit]
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: Ruff staged lint
+        entry: uv run --locked ruff check --no-fix
+        language: system
+        types_or: [python, pyi]
+        stages: [pre-commit]
+      - id: ruff-format
+        name: Ruff staged format check
+        entry: uv run --locked ruff format --check
+        language: system
+        types_or: [python, pyi]
+        stages: [pre-commit]
+      - id: full-local-gate
+        name: Qualify complete outgoing commit ref stream (fail closed without stdin)
+        entry: uv run --locked python scripts/check_before_push.py --from-stdin
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]

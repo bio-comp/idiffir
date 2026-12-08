@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 
+from iDiffIR.annotation import EvidenceAvailability
 from iDiffIR.splice_core.graph import IntronSupport, NodeKey, SpliceGraphContext
 
 
-class AlternativeSpliceSiteType(str, Enum):
+class AlternativeSpliceSiteType(StrEnum):
     """Alternative splice-site classes represented in traversal outputs."""
 
     ALT5 = "alt5"
@@ -65,12 +66,18 @@ def detect_intron_retention(
     """Detect intron-retention events from intron support summaries."""
     events: list[IntronRetentionEvent] = []
     for intron in context.introns:
+        if (
+            intron.evidence_availability != EvidenceAvailability.ASSESSED
+            or intron.retained_support is None
+            or intron.junction_support is None
+        ):
+            continue
         if intron.retained_support < min_retained_support:
             continue
         total = intron.retained_support + intron.junction_support
         if total < min_total_support:
             continue
-        retained_ratio = float(intron.retained_support) / float(total)
+        retained_ratio = 0.0 if total == 0 else float(intron.retained_support) / float(total)
         events.append(
             IntronRetentionEvent(
                 gene_id=intron.gene_id,
@@ -79,7 +86,7 @@ def detect_intron_retention(
                 intron_start=intron.intron_start,
                 intron_end=intron.intron_end,
                 retained_support=intron.retained_support,
-                spliced_support=intron.junction_support,
+                spliced_support=int(intron.junction_support or 0),
                 retained_ratio=retained_ratio,
             )
         )
@@ -113,15 +120,23 @@ def detect_exon_skipping(
             for successor_key in successors:
                 if not graph.has_edge(predecessor_key, successor_key):
                     continue
-                skipped_support = int(
-                    graph[predecessor_key][successor_key].get("junction_support", 0)
-                )
+                skip_edge = graph[predecessor_key][successor_key]
+                inc_left_edge = graph[predecessor_key][node_key]
+                inc_right_edge = graph[node_key][successor_key]
+                if any(
+                    edge.get("junction_support") is None
+                    or (
+                        "evidence_availability" in edge
+                        and edge["evidence_availability"] != EvidenceAvailability.ASSESSED.value
+                    )
+                    for edge in (skip_edge, inc_left_edge, inc_right_edge)
+                ):
+                    continue
+                skipped_support = int(skip_edge["junction_support"])
                 if skipped_support < min_skip_support:
                     continue
-                included_support = int(
-                    graph[predecessor_key][node_key].get("junction_support", 0)
-                ) + int(
-                    graph[node_key][successor_key].get("junction_support", 0)
+                included_support = int(inc_left_edge["junction_support"]) + int(
+                    inc_right_edge["junction_support"]
                 )
                 if included_support < min_include_support:
                     continue
@@ -165,16 +180,22 @@ def detect_alternative_splice_sites(
     min_support: int = 1,
 ) -> list[AlternativeSpliceSiteEvent]:
     """Detect ALT5/ALT3 events from per-intron donor/acceptor support groups."""
-    introns = [intron for intron in context.introns if intron.junction_support >= min_support]
+    introns = [
+        intron
+        for intron in context.introns
+        if intron.evidence_availability == EvidenceAvailability.ASSESSED
+        and intron.junction_support is not None
+        and intron.junction_support >= min_support
+    ]
     events: list[AlternativeSpliceSiteEvent] = []
     event_signatures: set[tuple[str, str, str, str, int, int]] = set()
 
     donor_groups: dict[tuple[str, str, str, int], list[IntronSupport]] = defaultdict(list)
     acceptor_groups: dict[tuple[str, str, str, int], list[IntronSupport]] = defaultdict(list)
     for intron in introns:
-        donor_groups[
-            (intron.gene_id, intron.chrom, intron.strand, intron.donor_position)
-        ].append(intron)
+        donor_groups[(intron.gene_id, intron.chrom, intron.strand, intron.donor_position)].append(
+            intron
+        )
         acceptor_groups[
             (intron.gene_id, intron.chrom, intron.strand, intron.acceptor_position)
         ].append(intron)
@@ -203,7 +224,7 @@ def detect_alternative_splice_sites(
                     site_type=AlternativeSpliceSiteType.ALT3,
                     donor_position=donor_position,
                     acceptor_position=intron.acceptor_position,
-                    support=intron.junction_support,
+                    support=int(intron.junction_support or 0),
                 )
             )
 
@@ -231,7 +252,7 @@ def detect_alternative_splice_sites(
                     site_type=AlternativeSpliceSiteType.ALT5,
                     donor_position=intron.donor_position,
                     acceptor_position=acceptor_position,
-                    support=intron.junction_support,
+                    support=int(intron.junction_support or 0),
                 )
             )
 

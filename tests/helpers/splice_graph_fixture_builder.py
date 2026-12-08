@@ -33,7 +33,7 @@ def _build_segment(
     segment.reference_id = 0
     segment.reference_start = start_0based
     segment.mapping_quality = 60
-    segment.cigar = cigar
+    segment.cigartuples = list(cigar)
     segment.next_reference_id = -1
     segment.next_reference_start = -1
     segment.template_length = 0
@@ -68,7 +68,7 @@ def build_splice_graph_fixture(tmp_path: Path) -> SpliceGraphFixture:
         "\n".join(
             [
                 (
-                    f'{chromosome}\tsynth\texon\t{start}\t{end}\t.\t+\t.\t'
+                    f"{chromosome}\tsynth\texon\t{start}\t{end}\t.\t+\t.\t"
                     f'gene_id "{gene_id}"; transcript_id "{transcript_id}";'
                 )
                 for start, end, transcript_id in exon_records

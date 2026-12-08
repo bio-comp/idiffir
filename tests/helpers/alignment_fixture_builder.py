@@ -17,7 +17,9 @@ class AlignmentFixture:
     region_end: int
 
 
-def _segment(name: str, start: int, cigar: tuple[tuple[int, int], ...], query_len: int) -> pysam.AlignedSegment:
+def _segment(
+    name: str, start: int, cigar: tuple[tuple[int, int], ...], query_len: int
+) -> pysam.AlignedSegment:
     seg = pysam.AlignedSegment()
     seg.query_name = name
     seg.query_sequence = "A" * query_len
@@ -25,7 +27,7 @@ def _segment(name: str, start: int, cigar: tuple[tuple[int, int], ...], query_le
     seg.reference_id = 0
     seg.reference_start = start
     seg.mapping_quality = 60
-    seg.cigar = cigar
+    seg.cigartuples = list(cigar)
     seg.next_reference_id = -1
     seg.next_reference_start = -1
     seg.template_length = 0
@@ -56,6 +58,7 @@ def _write_models(tmp_path: Path, chrom: str) -> tuple[Path, Path]:
 
 def build_alignment_fixture(tmp_path: Path, *, repeat_scale: int = 120) -> AlignmentFixture:
     chrom = "chr1"
+    tmp_path.mkdir(parents=True, exist_ok=True)
     reference_fasta = tmp_path / "ref.fa"
     reference_fasta.write_text(f">{chrom}\n" + ("A" * 4000) + "\n", encoding="utf-8")
     pysam.faidx(str(reference_fasta))
@@ -73,7 +76,10 @@ def build_alignment_fixture(tmp_path: Path, *, repeat_scale: int = 120) -> Align
         reads.append((260 + (i % 15), ((0, 25), (2, 5), (0, 20)), 45))
 
     reads.sort(key=lambda item: item[0])
-    segments = [_segment(f"r{idx}", start, cigar, query_len) for idx, (start, cigar, query_len) in enumerate(reads)]
+    segments = [
+        _segment(f"r{idx}", start, cigar, query_len)
+        for idx, (start, cigar, query_len) in enumerate(reads)
+    ]
 
     bam = tmp_path / "reads.bam"
     with pysam.AlignmentFile(bam, "wb", header=header) as out:
@@ -87,7 +93,9 @@ def build_alignment_fixture(tmp_path: Path, *, repeat_scale: int = 120) -> Align
             out.write(seg)
 
     cram = tmp_path / "reads.cram"
-    with pysam.AlignmentFile(cram, "wc", header=header, reference_filename=str(reference_fasta)) as out:
+    with pysam.AlignmentFile(
+        cram, "wc", header=header, reference_filename=str(reference_fasta)
+    ) as out:
         for seg in segments:
             out.write(seg)
     pysam.index(str(cram))

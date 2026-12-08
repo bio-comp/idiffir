@@ -5,7 +5,6 @@ from pathlib import Path
 
 import iDiffIR
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -16,11 +15,11 @@ def _pyproject_version() -> str:
     return match.group(1)
 
 
-def test_package_version_matches_pyproject():
+def test_package_version_matches_pyproject() -> None:
     assert iDiffIR.__version__ == _pyproject_version()
 
 
-def test_compileall_strict_syntaxwarning_gate():
+def test_compileall_strict_syntaxwarning_gate() -> None:
     result = subprocess.run(
         [
             sys.executable,

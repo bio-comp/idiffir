@@ -1,86 +1,118 @@
 #!/usr/bin/env python
-
-#
-#    Convert SAM to indexed, sorted BAM file with headers
-#
+#    Convert SAM to indexed, sorted BAM file using pysam.samtools
 #    Copyright (C) 2015  Michael Hamilton
-#
-#    This program is free software: you can redistribute it and/or modify
-#    it under the terms of the GNU General Public License as published by
-#    the Free Software Foundation, either version 3 of the License, or
-#    (at your option) any later version.
-#
-#    This program is distributed in the hope that it will be useful,
-#    but WITHOUT ANY WARRANTY; without even the implied warranty of
-#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-#    GNU General Public License for more details.
-#
-#    You should have received a copy of the GNU General Public License
-#    along with this program.  If not, see <http://www.gnu.org/licenses/>.
-#
+"""Convert a SAM file to a coordinate-sorted, indexed BAM file via ``pysam.samtools``."""
 
+from __future__ import annotations
 
-import os, sys, subprocess
+import sys
 import time
-from argparse import ArgumentParser, ArgumentTypeError
-FNULL = open(os.devnull, 'w')
+from argparse import ArgumentParser
+from collections.abc import Sequence
+from pathlib import Path
 
-def writeStatus(status):
-    sys.stderr.write('<%s> %s\n' % (time.asctime(),status))
+import pysam.samtools
 
-def convert(samfile, bamfile, verbose, processors, memory):
-    start = time.time()
-    # Convert to BAM
+
+def write_status(status: str) -> None:
+    """Write a timestamped status message to stderr."""
+    sys.stderr.write(f"<{time.asctime()}> {status}\n")
+
+
+def convert(
+    samfile: Path,
+    bamfile: Path,
+    *,
+    verbose: bool = False,
+    processors: int = 1,
+    memory_gb: int = 2,
+) -> Path:
+    """Convert ``samfile`` into a coordinate-sorted, indexed BAM at ``bamfile``."""
+    if not samfile.is_file():
+        raise FileNotFoundError(f"SAM input file not found: {samfile}")
+    if processors < 1:
+        raise ValueError("processors must be >= 1")
+    if memory_gb < 1:
+        raise ValueError("memory_gb must be >= 1")
+
+    start = time.monotonic()
+    bamfile.parent.mkdir(parents=True, exist_ok=True)
     if verbose:
-        writeStatus('Converting %s to %s' % (samfile,bamfile))
-    cmd = 'samtools view -Sbh %s > %s ' %(samfile, bamfile)
-    status_convert = subprocess.call(cmd,shell=True,stderr=FNULL)
-                                     
+        write_status(f"Sorting and converting {samfile} -> {bamfile}")
 
-    # Sort
+    pysam.samtools.sort(
+        "-@",
+        str(processors),
+        "-m",
+        f"{memory_gb}G",
+        "-O",
+        "bam",
+        "-o",
+        str(bamfile),
+        str(samfile),
+        catch_stdout=False,
+    )
     if verbose:
-        writeStatus('Sorting BAM file')
-    sorted_basename = "%s.sorted" %(bamfile.split(".bam")[0])
-    cmd = "samtools sort -@ %d -m %dG %s %s" %(processors, memory,  bamfile, sorted_basename)
-    status_sort = subprocess.call(cmd,shell=True)
-    
-    # mv rename sorted file
-    cmd = 'mv %s.bam %s' % ( sorted_basename, bamfile )
-    status_rename = subprocess.call(cmd,shell=True)
-
-    # Index
+        write_status(f"Indexing {bamfile}")
+    pysam.samtools.index("-@", str(processors), str(bamfile), catch_stdout=False)
     if verbose:
-        writeStatus('Generating BAM index')
-    cmd = "samtools index %s" % (bamfile)
-    status_index = subprocess.call(cmd,shell=True)
-
-    end = time.time()
-    if verbose:
-        writeStatus( 'Elapsed time: %.2f minutes.' %((end - start)/60.0))
-
-def main():
-    parser = ArgumentParser(description='Generate sorted BAM and index files for given SAM file')
-    parser.add_argument('samfile', type=str, help='Samfile to convert')
-    parser.add_argument('-o', '--outfile', dest='bamfile', 
-                      help='Name of converted BAM file [default=<sambase>.bam]')
-    parser.add_argument('-p', '--procs', dest='procs', type=int, default=1,
-                      help='Number of processors to use for BAM sorting (default 1)' )
-    parser.add_argument('-m', '--memory', dest='memory', type=int, default=2,
-                      help='Max memory (in GBs) for each processor used for BAM sorting (default 2)') 
+        elapsed_min = (time.monotonic() - start) / 60.0
+        write_status(f"Elapsed time: {elapsed_min:.2f} minutes.")
+    return bamfile
 
 
-    parser.add_argument('-v', '--verbose', dest='verbose', action='store_true', default='False',
-                      help='Print verbose output')
+def build_parser() -> ArgumentParser:
+    """Build argument parser for ``convertSam.py``."""
+    parser = ArgumentParser(description="Generate sorted BAM and index files for a SAM file.")
+    parser.add_argument("samfile", type=Path, help="Input SAM file to convert")
+    parser.add_argument(
+        "-o",
+        "--outfile",
+        dest="bamfile",
+        type=Path,
+        default=None,
+        help="Output BAM file path [default: <samfile>.bam]",
+    )
+    parser.add_argument(
+        "-p",
+        "--procs",
+        dest="procs",
+        type=int,
+        default=1,
+        help="Number of threads for sorting and indexing [default: 1]",
+    )
+    parser.add_argument(
+        "-m",
+        "--memory",
+        dest="memory",
+        type=int,
+        default=2,
+        help="Max memory per thread in GB [default: 2]",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        dest="verbose",
+        action="store_true",
+        default=False,
+        help="Print verbose status output",
+    )
+    return parser
 
-    args = parser.parse_args()
-    path = os.path.split(args.samfile)[0]
-    if not args.bamfile:
-        args.bamfile = os.path.join(path, os.path.basename(args.samfile).split('.')[0] + '.bam')
-    path = os.path.split(args.samfile)[0]
-    convert(args.samfile, args.bamfile, args.verbose, args.procs, args.memory)
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run SAM-to-sorted-indexed-BAM conversion."""
+    args = build_parser().parse_args(argv)
+    target = args.bamfile if args.bamfile is not None else args.samfile.with_suffix(".bam")
+    convert(
+        args.samfile,
+        target,
+        verbose=bool(args.verbose),
+        processors=int(args.procs),
+        memory_gb=int(args.memory),
+    )
+    return 0
+
 
 if __name__ == "__main__":
-    main()
-    
-
-    
+    raise SystemExit(main())

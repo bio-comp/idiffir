@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27.0,<2.0.0"]
 build-backend = "hatchling.build"
 
 [project.urls]
@@ -8,46 +8,41 @@ Repository = "https://github.com/bio-comp/iDiffIR"
 
 [project]
 name = "iDiffIR"
-version = "0.3.2"
-description = "Identifying differential intron retention from RNA-seq"
+version = "0.4.0"
+description = "Standalone differential intron retention analysis from RNA-seq"
 readme = "README.md"
-requires-python = ">=3.10"
-license = { text = "GNU General Public License" }
+requires-python = ">=3.14,<3.15"
+license = { file = "LICENSE" }
 authors = [{ name = "Mike Hamilton", email = "mike.hamilton7@gmail.com" }]
 
 classifiers = [
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.10",
-  "Programming Language :: Python :: 3.11",
-  "Programming Language :: Python :: 3.12",
-  "License :: OSI Approved :: GNU General Public License (GPL)",
+  "Programming Language :: Python :: 3.14",
+  "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
   "Operating System :: OS Independent",
 ]
 dependencies = [
-    "scipy",
-    "numpy",
-    "matplotlib",
-    "pysam",
-    "gffutils>=0.13",
-    "networkx>=3.4.2",
-    "scikit-learn>=1.7.2",
-    "skops>=0.13.0",
+  "scipy>=1.16.0",
+  "numpy>=2.3.0",
+  "pysam>=0.24.1",
+  "gffutils>=0.13",
+  "networkx>=3.4.2",
+  "scikit-learn>=1.7.2",
+  "skops>=0.13.0",
+  "pydantic>=2.10.0",
+  "pydantic-settings>=2.7.0",
+  "polars>=1.20.0",
+  "logfire>=3.0.0",
 ]
 
 [project.scripts]
 "idiffir.py" = "scripts.idiffir:main"
-"idiffir_plotter.py" = "scripts.idiffir_plotter:main"
 "getDepths.py" = "scripts.getDepths:main"
 "convertSam.py" = "scripts.convertSam:main"
-"simulate_IR.py" = "scripts.simulate_IR:main"
-"make_MISO_IR_GFF.py" = "scripts.make_MISO_IR_GFF:main"
-"make_MISO_AS_GFF.py" = "scripts.make_MISO_AS_GFF:main"
-"make_MISO_SE_GFF.py" = "scripts.make_MISO_SE_GFF:main"
 "get_gene_expression.py" = "scripts.get_gene_expression:main"
 "get_intron_expression.py" = "scripts.get_intron_expression:main"
-"run_miso_ir.py" = "scripts.run_miso_ir:main"
-"migrate_classifier_archives.py" = "scripts.migrate_classifier_archives:main"
 "train_splice_site_svm.py" = "scripts.train_splice_site_svm:main"
+"idiffir-genomespy" = "scripts.export_genomespy_spec:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["iDiffIR", "scripts"]
@@ -65,32 +60,59 @@ markers = [
   "performance: Performance-sensitive tests intended for local or dedicated runners.",
 ]
 
+[tool.coverage.run]
+source = ["iDiffIR", "scripts"]
+branch = true
+parallel = true
+patch = ["subprocess"]
+
+[tool.coverage.report]
+show_missing = true
+precision = 2
+fail_under = 85
+
 [tool.ruff]
-target-version = "py310"
+target-version = "py314"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP"]
-extend-select = ["ANN", "C90"]
-ignore = [
-  # Keep migration velocity while we incrementally reduce Any-heavy legacy paths.
-  "ANN401",
-]
+select = ["E", "F", "I", "W", "UP", "ANN", "C90", "B"]
 
 [tool.ruff.lint.flake8-annotations]
-allow-star-arg-any = true
+allow-star-arg-any = false
 suppress-dummy-args = true
 
 [tool.ruff.lint.mccabe]
 max-complexity = 12
 
+[tool.mypy]
+python_version = "3.14"
+strict = true
+warn_unused_configs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+show_error_codes = true
+
+# Narrow module-specific accommodations for untyped third-party scientific packages only.
+[[tool.mypy.overrides]]
+module = [
+  "gffutils.*",
+  "networkx.*",
+  "pysam.*",
+  "scipy.*",
+  "sklearn.*",
+  "skops.*",
+]
+ignore_missing_imports = true
+
 [dependency-groups]
 dev = [
-    "mypy>=1.19.1",
-    "pytest>=8.4.2",
-    "pytest-cov>=7.0.0",
-    "ruff>=0.15.2",
-    "build>=1.2",
-    "scikit-learn>=1.7.2",
-    "joblib>=1.5.3",
+  "hatchling>=1.27.0,<2.0.0",
+  "mypy>=1.19.1",
+  "pytest>=9.0.0",
+  "pytest-cov>=7.0.0",
+  "pytest-randomly>=4.0.0",
+  "hypothesis>=6.120.0",
+  "ruff>=0.15.2",
+  "build>=1.2",
 ]

@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+# Native Git pre-commit hook delegating staged Ruff checks to prek.
+set -eu
+exec prek run --hook-stage pre-commit

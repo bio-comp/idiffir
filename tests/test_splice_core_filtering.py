@@ -90,3 +90,162 @@ def test_training_cli_writes_skops_bundle(tmp_path: Path) -> None:
     assert completed.returncode == 0, completed.stderr
     assert artifact_path.exists()
     assert metadata_path.exists()
+
+
+@pytest.mark.unit
+def test_extract_sequence_context_both_strands_and_bundle_errors(tmp_path: Path) -> None:
+    """extract_sequence_context handles + and - strands, donor/acceptor, and rejects bad inputs."""
+    import pysam
+
+    from iDiffIR.splice_core.filtering import (
+        SequenceSiteLabel,
+        SpliceSiteSvmModel,
+        SpliceSiteType,
+        TrainableSequenceRecord,
+        extract_sequence_context,
+        load_splice_site_model,
+    )
+
+    # 1-based positions:
+    # 1..10: AAAAAAAAAA
+    # 11..12: GT (plus-strand donor dimer at position 11)
+    # 13..20: CCCCCCCC
+    # 21..22: AG (plus-strand acceptor dimer ending at 22; exon starts at 23)
+    # 23..32: TTTTTTTTTT
+    # Plus-strand sequence: 10*A + GT + 8*C + AG + 10*T (32 bp)
+    # On minus strand, revcomp of 11..12 (GT) is AC; revcomp of 21..22 (AG) is CT.
+    # Include minus-strand donor (AC -> GT) and acceptor (CT -> AG) motifs.
+    seq = "AAAAAAAAAA" + "GT" + "CCCCCCCC" + "AG" + "TTTTTTTTTT" + "AC" + "GGGGGG" + "CT" + "AAAAAA"
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(f">chr1\n{seq}\n", encoding="utf-8")
+    pysam.faidx(str(fasta))
+
+    plus_donor = extract_sequence_context(
+        fasta_path=fasta,
+        chrom="chr1",
+        position=10,
+        strand="+",
+        site_type=SpliceSiteType.DONOR,
+        exon_window=4,
+        intron_window=4,
+    )
+    assert plus_donor.dimer == "GT"
+    assert plus_donor.exon_sequence == "AAAA"
+    assert plus_donor.intron_sequence == "GTCC"
+
+    plus_acceptor = extract_sequence_context(
+        fasta_path=fasta,
+        chrom="chr1",
+        position=23,
+        strand="+",
+        site_type=SpliceSiteType.ACCEPTOR,
+        exon_window=4,
+        intron_window=4,
+    )
+    assert plus_acceptor.dimer == "AG"
+    assert plus_acceptor.exon_sequence == "TTTT"
+    assert plus_acceptor.intron_sequence == "CCAG"
+
+    # Minus-strand donor at position 34 (intron is 33..34 = TT? Wait: 33..34 is AC at 33..34!
+    # 1..10(10), 11..12(2)=12, 13..20(8)=20, 21..22(2)=22, 23..32(10)=32, 33..34(2)=AC!
+    # On minus strand, donor position=34 has intron=[31..34] ending at 34? Let's verify dimer!)
+    minus_donor = extract_sequence_context(
+        fasta_path=fasta,
+        chrom="chr1",
+        position=35,
+        strand="-",
+        site_type=SpliceSiteType.DONOR,
+        exon_window=4,
+        intron_window=4,
+    )
+    assert minus_donor.dimer == "GT"
+
+    # On minus strand, 35..40=GGGGGG, 41..42=CT (revcomp = AG) -> acceptor at position 40
+    minus_acceptor = extract_sequence_context(
+        fasta_path=fasta,
+        chrom="chr1",
+        position=40,
+        strand="-",
+        site_type=SpliceSiteType.ACCEPTOR,
+        exon_window=4,
+        intron_window=4,
+    )
+    assert minus_acceptor.dimer == "AG"
+
+    # Invalid parameters fail loudly
+    with pytest.raises(ValueError, match="strand"):
+        extract_sequence_context(
+            fasta_path=fasta,
+            chrom="chr1",
+            position=11,
+            strand=".",
+            site_type=SpliceSiteType.DONOR,
+            exon_window=4,
+            intron_window=4,
+        )
+    with pytest.raises(ValueError, match="1-based"):
+        extract_sequence_context(
+            fasta_path=fasta,
+            chrom="chr1",
+            position=0,
+            strand="+",
+            site_type=SpliceSiteType.DONOR,
+            exon_window=4,
+            intron_window=4,
+        )
+    with pytest.raises(ValueError, match="exon_window"):
+        extract_sequence_context(
+            fasta_path=fasta,
+            chrom="chr1",
+            position=11,
+            strand="+",
+            site_type=SpliceSiteType.DONOR,
+            exon_window=0,
+            intron_window=4,
+        )
+    with pytest.raises(ValueError, match="Invalid reference window"):
+        extract_sequence_context(
+            fasta_path=fasta,
+            chrom="chr1",
+            position=2,
+            strand="+",
+            site_type=SpliceSiteType.DONOR,
+            exon_window=5,
+            intron_window=4,
+        )
+    with pytest.raises(KeyError):
+        extract_sequence_context(
+            fasta_path=fasta,
+            chrom="chr_missing",
+            position=11,
+            strand="+",
+            site_type=SpliceSiteType.DONOR,
+            exon_window=4,
+            intron_window=4,
+        )
+
+    # classify_context and load_splice_site_model round-trip
+    records = [
+        TrainableSequenceRecord(sequence="AAAAGTCC", label=SequenceSiteLabel.POSITIVE),
+        TrainableSequenceRecord(sequence="AAAAGTCA", label=SequenceSiteLabel.POSITIVE),
+        TrainableSequenceRecord(sequence="AAAAGTCG", label=SequenceSiteLabel.POSITIVE),
+        TrainableSequenceRecord(sequence="TTTTTTGG", label=SequenceSiteLabel.NEGATIVE),
+        TrainableSequenceRecord(sequence="TTTTCCGG", label=SequenceSiteLabel.NEGATIVE),
+        TrainableSequenceRecord(sequence="TTTTGGGG", label=SequenceSiteLabel.NEGATIVE),
+    ]
+    model = SpliceSiteSvmModel.train(records)
+    label, score = model.classify_context(plus_donor)
+    assert label in (0, 1)
+    assert isinstance(score, float)
+
+    art = tmp_path / "m.skops"
+    meta = tmp_path / "m.metadata.json"
+    model.save(artifact_path=art, metadata_path=meta)
+    loaded_from_art = load_splice_site_model(art)
+    loaded_from_meta = load_splice_site_model(meta)
+    assert loaded_from_art.metadata == loaded_from_meta.metadata
+
+    with pytest.raises(FileNotFoundError):
+        load_splice_site_model(tmp_path / "missing.skops")
+    with pytest.raises(ValueError, match="Unsupported model specification path"):
+        load_splice_site_model(tmp_path / "bad.txt")

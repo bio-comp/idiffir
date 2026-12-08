@@ -1,0 +1,194 @@
+"""Deterministic outside-tree scientific verification for an installed iDiffIR wheel.
+
+Runs inside a temporary directory using an installed wheel virtual environment
+to prove:
+1. ``iDiffIR`` imports from site-packages (not the source tree) with zero
+   ``SpliceGrapher`` or ``matplotlib`` modules available.
+2. ``idiffir.py`` executes an end-to-end differential intron retention workflow
+   on a deterministic synthetic 2-gene + unrelated-contig fixture.
+3. Result artifacts pass full containment, checksum, schema, coordinate, key,
+   referential, and population validation, preserve exact unrelated contig
+   lengths (no fabrication), and produce expected opposite-sign fold changes.
+4. ``idiffir-genomespy`` exports valid GenomeSpy 1.3.0 locus specs with exact
+   reference contig lengths and unique sample/condition tracks.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import polars as pl
+import pysam
+
+import iDiffIR
+from iDiffIR.results import load_result_bundle
+
+
+def _build_deterministic_fixture(work_dir: Path) -> tuple[Path, Path, Path]:
+    gff = work_dir / "wheel_smoke.gff3"
+    gff.write_text(
+        "\n".join(
+            [
+                "##gff-version 3",
+                "chr1\tsmoke\tgene\t1\t300\t.\t+\t.\tID=G_up;Name=G_up",
+                "chr1\tsmoke\tmRNA\t1\t300\t.\t+\t.\tID=T_up;Parent=G_up",
+                "chr1\tsmoke\texon\t1\t100\t.\t+\t.\tID=E1;Parent=T_up",
+                "chr1\tsmoke\texon\t201\t300\t.\t+\t.\tID=E2;Parent=T_up",
+                "chr1\tsmoke\tgene\t501\t800\t.\t+\t.\tID=G_down;Name=G_down",
+                "chr1\tsmoke\tmRNA\t501\t800\t.\t+\t.\tID=T_down;Parent=G_down",
+                "chr1\tsmoke\texon\t501\t600\t.\t+\t.\tID=E3;Parent=T_down",
+                "chr1\tsmoke\texon\t701\t800\t.\t+\t.\tID=E4;Parent=T_down",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _write_bam(name: str, *, ir_up: int, ir_down: int) -> Path:
+        raw = work_dir / f"{name}.unsorted.bam"
+        final = work_dir / f"{name}.bam"
+        header = {
+            "HD": {"VN": "1.6"},
+            "SQ": [
+                {"SN": "chr1", "LN": 1500},
+                {"SN": "chr_tiny", "LN": 10},
+            ],
+        }
+        with pysam.AlignmentFile(str(raw), "wb", header=header) as handle:
+            idx = 0
+
+            def _emit(pos_0: int, cigar: list[tuple[int, int]]) -> None:
+                nonlocal idx
+                idx += 1
+                seg = pysam.AlignedSegment(handle.header)
+                seg.query_name = f"r_{idx}"
+                seg.reference_id = 0
+                seg.reference_start = pos_0
+                seg.cigartuples = cigar
+                seq_len = sum(length for op, length in cigar if op == 0)
+                seg.query_sequence = "A" * seq_len
+                seg.query_qualities = pysam.qualitystring_to_array("I" * seq_len)
+                seg.mapping_quality = 60
+                handle.write(seg)
+
+            for pos_0 in (10, 210, 510, 710):
+                for _ in range(16):
+                    _emit(pos_0, [(0, 80)])
+            for _ in range(12):
+                _emit(60, [(0, 40), (3, 100), (0, 40)])
+                _emit(560, [(0, 40), (3, 100), (0, 40)])
+            for _ in range(ir_up):
+                _emit(110, [(0, 80)])
+            for _ in range(ir_down):
+                _emit(610, [(0, 80)])
+        pysam.sort("-o", str(final), str(raw))
+        pysam.index(str(final))
+        raw.unlink()
+        return final
+
+    bam_f1 = _write_bam("factor1", ir_up=20, ir_down=2)
+    bam_f2 = _write_bam("factor2", ir_up=2, ir_down=20)
+    return gff, bam_f1, bam_f2
+
+
+def run_wheel_scientific_smoke(*, forbidden_source_root: Path | None = None) -> None:
+    """Verify the installed wheel end-to-end on a deterministic scientific fixture."""
+    if importlib.util.find_spec("iDiffIR.SpliceGrapher") is not None:
+        raise RuntimeError("Forbidden module 'iDiffIR.SpliceGrapher' found in wheel env.")
+    if importlib.util.find_spec("matplotlib") is not None:
+        raise RuntimeError("Forbidden module 'matplotlib' found in wheel env.")
+
+    imported_path = Path(str(iDiffIR.__file__)).resolve()
+    if forbidden_source_root is not None and imported_path.is_relative_to(
+        forbidden_source_root.resolve()
+    ):
+        raise RuntimeError(
+            f"iDiffIR imported from source tree '{imported_path}' instead of installed wheel."
+        )
+
+    venv_bin = Path(sys.executable).parent
+    with tempfile.TemporaryDirectory(prefix="idiffir_wheel_sci_") as tmp_dir:
+        work_dir = Path(tmp_dir)
+        gff, bam_f1, bam_f2 = _build_deterministic_fixture(work_dir)
+        out_dir = work_dir / "out"
+
+        subprocess.run(
+            [
+                str(venv_bin / "idiffir.py"),
+                str(gff),
+                str(bam_f1),
+                str(bam_f2),
+                "-l",
+                "same",
+                "same",
+                "-c",
+                "0.5",
+                "-m",
+                "BH",
+                "--assembly",
+                "wheel_qual_v1",
+                "--genomespy-spec",
+                "-o",
+                str(out_dir),
+            ],
+            cwd=work_dir,
+            check=True,
+        )
+
+        manifest_path = out_dir / "artifacts" / "manifest.json"
+        bundle = load_result_bundle(manifest_path, verify_hashes=True)
+        if bundle.manifest.reference.contigs != {"chr1": 1500, "chr_tiny": 10}:
+            raise RuntimeError(
+                f"Unexpected reference contigs in manifest: {bundle.manifest.reference.contigs}"
+            )
+        if bundle.manifest.population.tested != 2:
+            raise RuntimeError(
+                f"Expected 2 tested IR events, observed {bundle.manifest.population.tested}"
+            )
+
+        by_gene = {
+            str(row["gene_id"]): float(row["log2_fold_change"])
+            for row in bundle.events.filter(pl.col("status") == "tested").to_dicts()
+        }
+        if not (by_gene["G_up"] > 0.0 and by_gene["G_down"] < 0.0):
+            raise RuntimeError(f"Expected opposite signed IR fold changes, observed {by_gene}")
+
+        cli_spec_path = work_dir / "G_down.cli.genomespy.json"
+        subprocess.run(
+            [
+                str(venv_bin / "idiffir-genomespy"),
+                "--manifest",
+                str(manifest_path),
+                "--gene",
+                "G_down",
+                "--assembly",
+                "wheel_qual_v1",
+                "-o",
+                str(cli_spec_path),
+            ],
+            cwd=work_dir,
+            check=True,
+        )
+        spec = json.loads(cli_spec_path.read_text(encoding="utf-8"))
+        contigs = {c["name"]: c["size"] for c in spec["genomes"]["wheel_qual_v1"]["contigs"]}
+        if contigs != {"chr1": 1500, "chr_tiny": 10}:
+            raise RuntimeError(f"GenomeSpy fabricated contig sizes: {contigs}")
+        cov_tracks = [t["name"] for t in spec["vconcat"] if str(t["name"]).startswith("coverage_")]
+        if cov_tracks != ["coverage_factor1_rep1", "coverage_factor2_rep1"]:
+            raise RuntimeError(f"Unexpected coverage track identities: {cov_tracks}")
+
+
+def main() -> int:
+    forbidden = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    run_wheel_scientific_smoke(forbidden_source_root=forbidden)
+    print(f"wheel_scientific_smoke_ok {iDiffIR.__version__}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

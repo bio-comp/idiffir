@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+# Native Git pre-push hook for iDiffIR.
+# Receives the complete multi-ref outgoing stream on stdin (<local_ref> <local_sha>
+# <remote_ref> <remote_sha>) and qualifies EVERY non-delete outgoing commit SHA in
+# a clean detached temporary Git worktree.
+set -eu
+exec uv run --locked python scripts/check_before_push.py --from-stdin

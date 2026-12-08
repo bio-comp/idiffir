@@ -1,6 +1,4 @@
 #!/usr/bin/env python
-
-#
 #    iDiffIR- identifying differential intron retention (IR) from RNA-seq
 #    Copyright (C) 2015  Michael Hamilton
 #
@@ -8,418 +6,487 @@
 #    it under the terms of the GNU General Public License as published by
 #    the Free Software Foundation, either version 3 of the License, or
 #    (at your option) any later version.
-#
-#    This program is distributed in the hope that it will be useful,
-#    but WITHOUT ANY WARRANTY; without even the implied warranty of
-#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-#    GNU General Public License for more details.
-#
-#    You should have received a copy of the GNU General Public License
-#    along with this program.  If not, see <http://www.gnu.org/licenses/>.
-#
-prompt_art = r"""
-     _        _    _  ___   _
- o  | \  o  _|_  _|_   |   |_)
- |  |_/  |   |    |   _|_  | \
-
-"""
-
-"""
-Main iDiffIR script
-
-:author: Mike Hamilton
-"""
-import os, sys, numpy, pysam
-from iDiffIR.IntronModel import *
-from iDiffIR.Plot import *
-from iDiffIR.Stat import *
-import matplotlib
-matplotlib.use('agg')
-import matplotlib
-matplotlib.use('agg')
-from iDiffIR.SpliceGrapher.formats.fasta import *
-from argparse import ArgumentParser, ArgumentTypeError
-from iDiffIR.SpliceGrapher.shared.utils      import *
-from iDiffIR.SpliceGrapher.formats.loader import loadGeneModels
-
-
-def fileList( raw ):
-    """Converts a **:**-separated string of file paths into a list
-
-    Parameters
-    ----------
-    raw : string containing paths separated by a **:**
-
-    Returns
-    -------
-    p : list
-        List of file paths
-
-    """
-    return [ r.strip() for r in raw.strip().split(':')]
-
-def parseArgs():
-    """Parse command line arguments
-
-    Returns
-    -------
-    a : argparse.ArgumentParser
-
-    """
-    parser = ArgumentParser(description='Identify differentially expressed introns.')
-    parser.add_argument('-v', '--verbose',dest='verbose', action='store_true',
-                        default=False, help="verbose output [default is quiet running]")
-    parser.add_argument('-n', '--noplot', dest='noplot', action='store_true',
-                        default=False, help="Do not plot figures [default is to make figures]")
-
-    parser.add_argument('-l', '--factorlabel', dest="factorlabels",action='store', nargs=2,
-                        type=str, default=['factor1','factor2'],
-                        help="factor labels, example:  -f Mutant Wildtype", metavar='FACTORLABEL')
-    parser.add_argument('-o', '--output-dir',dest='outdir', action='store',
-                        default='iDiffIR_output', help="output file directory name")
-    parser.add_argument('-s', '--shrink_introns', dest='shrink_introns', action='store_true',
-                        default=False, help='shrink introns for depth plots [default is no shrinking]')
-    parser.add_argument('-k', '--krange', dest='krange', action='store',
-                        default=[2,6], type=int, help='kmin kmax; [default is to search for kmax]', nargs=2)
-    parser.add_argument('-c', '--coverage', dest='coverage', action='store', default=0.99,
-                        type=float, help='coverage cutoff, default = 0.99')
-    parser.add_argument('-d', '--dexpThresh', dest='dexpThresh', action='store', default=10,
-                        type=float, help='differential gene expression threshold, [default = 10]')
-    parser.add_argument('-p', '--procs', dest='procs', action='store', default=1,
-                        type=int, help='Number of processing cores to use, [default = 1]')
-
-    parser.add_argument('-f', '--fdrlevel', dest='fdrlevel', action='store', default=0.05,
-                        type=float, help='FDR test level, [default = 0.05]')
-
-#    parser.add_argument('-n', '--numClusts', dest='numClusts', action='store', default=5,
-#                        help='number of clusters for generating global bias curves (for addressing read depth bias')
-#    parser.add_argument('-d', '--diagnositcs', dest='plotDiagnostics', action='store_true', default=True,
-#                        help='Plot diagnostic figures, default = True')
-#    parser.add_argument('-b', '--biasAdj', dest='biasAdj', action='store_true',
-#                        default=False, help='Plot diagnostic figures, default = True')
-    parser.add_argument('-g', '--graph-dirs', dest='graphDirs', type=fileList,
-                        help='colon-separated list of directories to recursively search for SpliceGrapher predictions')
-    parser.add_argument('-G', '--graph-dirs-only', dest='graphDirsOnly', type=fileList,
-                        help='colon-separated list of directories to recursively search for SpliceGrapher predictions. \
-                        In this case only the predicted graphs are used. i.e. the gene models are only used in plots \
-                        and not for building reduced gene models.  Useful for poorly annotated genomes.')
-
-    parser.add_argument('-m', '--multTest', dest='multTest', choices=['BF', 'BH', 'QV'], type=str, default='QV',
-                        help='Multiple testing adjustment method BF: Bonferroni, BH: Benjamini-Hochberg, QV: q-values [default = QV]')
-
-    parser.add_argument('-e', '--event', choices=['IR', 'SE'], type=str, default='IR',
-                        help='AS event to test, IR: Intron Retention, SE: Exon Skipping [default = IR] [default is IR]')
-    parser.add_argument('genemodel', type=str,
-                        help="gene model file: NAME.gtf[.gz] | NAME.gff[.gz]")
-    parser.add_argument('factor1bamfiles', type=fileList,
-                        help="colon-separated list of bamfiles: PATH-TO-REPLICATE_1[:PATH-TO-REPLICATE_2,...]")
-    parser.add_argument('factor2bamfiles', type=fileList,
-                        help="colon-separated list of bamfiles: PATH-TO-REPLICATE_1[:PATH-TO-REPLICATE_2,...]")
-
-
-    args = parser.parse_args()
-    if not validateArgs( args ):
-        raise Exception("Argument Errors: check arguments and usage!")
-    return args
-
-def _validateBamfiles(bamfileList):
-    """Check if bamfiles exist
-
-    Parameters
-    ----------
-    bamfileList : List of paths to check
-
-    Returns
-    -------
-    b : bool
-        True if all files exist at given paths
-
-    """
-    bamfilesOK = True
-    for f in bamfileList:
-        if not os.path.exists(f):
-            sys.stderr.write('**bamfile %s not found\n' % f )
-            bamfilesOK = False
-    return bamfilesOK
-
-def validateArgs( nspace ):
-    """Verify program arguments
-
-    Checks all arguments to **idiffir.py** for consistency
-    and feasibilty.
-
-    Parameters
-    ----------
-    nspace : argparse.Namespace object containing **idiffir.py** arguments
-
-    .. todo:: add rest of argument checks
-
-    Returns
-    -------
-    b : bool
-        True if parameters are feasible
-
-    """
-    geneModelOK  = True
-    cParamOK     = True
-
-    # bamfiles
-    cfOK1 = _validateBamfiles(nspace.factor1bamfiles)
-    cfOK2 = _validateBamfiles(nspace.factor2bamfiles)
-    countFilesOK = cfOK1 and cfOK2
-
-    # gene model
-    if not os.path.isfile(nspace.genemodel):
-        sys.stderr.write('**Genene model file %s not found\n' % nspace.genemodel )
-        geneModelOK = False
-
-    # check event coverage parameter
-    if nspace.coverage < 0 or nspace.coverage > 1:
-        sys.stderr.write( 'Feasible values of coverage filter `-c`, `--coverage`: 0 <= c <= 1\n')
-        cParamOK = False
-
-
-    return countFilesOK and cParamOK and geneModelOK
-
-def makeOutputDir(nspace):
-    """Make output directories
-
-    Make output directories and subdirectories for **iDiffIR** output
-
-    Parameters
-    ----------
-    nspace : argparse.Namespace object with **idiffir.py** parameters
-
-    Returns
-    -------
-    status : bool
-             True if directories were able to be created or already exist.
-    """
-    try:
-        # build main directory
-        if not os.path.exists(nspace.outdir):
-            os.makedirs(nspace.outdir)
-
-        # build figures subdirectory
-        if not os.path.exists(os.path.join(nspace.outdir, 'figures')) and not nspace.noplot:
-            os.makedirs(os.path.join(nspace.outdir, 'figures'))
-
-        # build figuresLog subdirectory
-        if not os.path.exists(os.path.join(nspace.outdir, 'figuresLog')) and not nspace.noplot:
-            os.makedirs(os.path.join(nspace.outdir, 'figuresLog'))
-
-        # HTML output not implemented yet
-        # # build HTML directory
-        # if not os.path.exists(os.path.join(nspace.outdir, 'HTML')):
-        #     os.makedirs(os.path.join(nspace.outdir, 'HTML'))
-
-        # build lists subdirectory
-        if not os.path.exists(os.path.join(nspace.outdir, 'lists')):
-            os.makedirs(os.path.join(nspace.outdir, 'lists'))
-
-    # couldn't make a directory...
-    except OSError:
-        return False
-    # all ok
-    return True
-
-def writeStatus( status, verbose=False ):
-    """Print status message
-
-    Pretty-print status message to stdout
-
-    Parameters
-    ----------
-    status  : string to write
-    verbose : whether to display status
-
-    """
-    # do nothing if we're keeping quiet
-    if not verbose: return
-
-    # print otherwise
-    n = len(status)+2
-    sys.stderr.write( '%s\n' % ( '-' * n ) )
-    sys.stderr.write( ' %s \n' % ( status ) )
-    sys.stderr.write( '%s\n' % ( '-' * n ) )
-
-def runIntron(gene_records, gene_model, nspace, valid_chroms, f1_lnorm, f2_lnorm):
-    """Run differential IR analysis
-
-    Run **iDiffIR** differential intron retention analysis.
-
-    Parameters
-    ----------
-    gene_records : list of IntronModel.IntronModel objects
-    gene_model   : SpliceGrapher.formats.GeneModel.GeneModel
-                  Gene model object for the provided genome
-    nspace      : argparse.ArgumentParser
-                  Command line arguments for **idiffir.py**
-
-    """
-    # depricated bias adjustment
-    #    if nspace.biasAdj:
-    #        f1Codes, f2Codes, f1Cnt, f2Cnt = removePositionalBias(
-    #            geneRecords, f1Dict, f1Dict, nspace.numClusts)
-    #        rmi = rmsip(geneRecords, f1Dict, f2Dict )
-    #        plotGBCs( f1Codes, f2Codes, f1Cnt, f2Cnt, rmi, nspace.outdir)
-    a_vals = range(nspace.krange[0], nspace.krange[1] + 1)
-    # compute differential IR statistics
-    writeStatus('Computing statistics', nspace.verbose)
-    computeIRStatistics(gene_records, nspace, valid_chroms, f1_lnorm, f2_lnorm)
-
-    # create a summary dictionary of results
-    summary_dict = summary(gene_records, a_vals, nspace.fdrlevel)
-    # write full latex table
-    fullTexTable(summary_dict, os.path.join(nspace.outdir, 'lists'))
-    # write gene lists
-    writeLists(summary_dict, os.path.join(nspace.outdir, 'lists'))
-    # write all IR events
-    writeAll(gene_records, a_vals, os.path.join(nspace.outdir, 'lists'))
-    #writeGeneExpression(geneRecords, os.path.join(nspace.outdir, 'lists'))
-
-    # plot figures for significant events
-    writeStatus('Plotting Depths', nspace.verbose)
-    f1_labs = ['%s Rep %d' % (nspace.factorlabels[0], i + 1) for i in range(len(nspace.factor1bamfiles))]
-    f2_labs = ['%s Rep %d' % (nspace.factorlabels[1], i + 1) for i in range(len(nspace.factor2bamfiles))]
-
-    # finish up if we're not plotting
-    if nspace.noplot: return
-
-    # plot diagnostic figures (p-value distribution and MvA )
-    plotPDist(gene_records, os.path.join(nspace.outdir, 'figures'))
-    plotMVA(gene_records, a_vals, os.path.join(nspace.outdir, 'figures'))
-
-    plotResults( gene_records, f1_labs+f2_labs,
-                 nspace, gene_model, False,
-                 os.path.join(nspace.outdir, 'figures'))
-    plotResults( gene_records, f1_labs+f2_labs,
-                 nspace, gene_model, True,
-                 os.path.join(nspace.outdir, 'figuresLog'))
-
-
-def runExon(gene_records, gene_model, nspace, valid_chroms, f1_lnorm, f2_lnorm):
-    """Run differential exon skipping analysis
-
-    Run iDiffIR's differential exon skipping analysis
-
-    Parameters
-    ----------
-    gene_records : list
-                  List of IntronModel.IntronModel objects
-    gene_model   : SpliceGrapher.formats.GeneModel.GeneModel
-                  Gene model object for the provided genome
-    nspace      : argparse.ArgumentParser
-                  Command line arguments for **idiffir.py**
-
-    """
-    a_vals = range(nspace.krange[0], nspace.krange[1] + 1)
-    writeStatus("Computing SE statistics", nspace.verbose)
-    computeSEStatistics(gene_records, nspace, valid_chroms, f1_lnorm, f2_lnorm)
-    summary_dict_se = summarySE(gene_records, a_vals, nspace.fdrlevel)
-    fullTexTableSE(summary_dict_se, os.path.join(nspace.outdir, 'lists'))
-    #writeListsSE( summaryDict, os.path.join(nspace.outdir, 'lists'))
-    writeAllSE(gene_records, a_vals, os.path.join(nspace.outdir, 'lists'))
-    writeStatus("Plotting Depths", nspace.verbose)
-    f1_labs = ['%s Rep %d' % (nspace.factorlabels[0], i + 1) for i in range(len(nspace.factor1bamfiles))]
-    f2_labs = ['%s Rep %d' % (nspace.factorlabels[1], i + 1) for i in range(len(nspace.factor2bamfiles))]
-
-    if nspace.noplot: return
-    plotPDistSE(gene_records, os.path.join(nspace.outdir, 'figures'))
-    plotMVASE(gene_records, a_vals, os.path.join(nspace.outdir, 'figures'))
-    plotResultsSE( gene_records, f1_labs+f2_labs,
-                 nspace, gene_model, False,
-                 os.path.join(nspace.outdir, 'figures'))
-    plotResultsSE( gene_records, f1_labs+f2_labs,
-                 nspace, gene_model, True,
-                 os.path.join(nspace.outdir, 'figuresLog'))
-
-
-def _dispatch(event):
-    """Run differential event analysis for given event
-
-    Dispatch differential analysis to corresponding function
-
-    Parameters
-    ----------
-    event : str
-            Either IR or SE indicating intron retention or exon skipping
-    """
-    # run differential IR analysis
-    if event == 'IR':
-        return runIntron
-
-    # run differential SE analysis
-    elif event == 'SE':
-        return runExon
-
-    # invalalid event ID
-    else:
-        raise ValueError
-
-def getValidChromosomes(nspace):
-    """Find chromosomes that are covered in
-       each bamfile
-
-    """
-    f1Chroms = [ ]
-    for path in nspace.factor1bamfiles:
-        bamfile = pysam.Samfile(path, 'rb')
-        f1Chroms.append(set([chrom.lower() for chrom in bamfile.references]))
-    f2Chroms = [ ]
-    for path in nspace.factor2bamfiles:
-        bamfile = pysam.Samfile(path, 'rb')
-        f2Chroms.append(set([chrom.lower() for chrom in bamfile.references]))
-    f1Chroms = set.intersection( *f1Chroms )
-    f2Chroms = set.intersection( *f2Chroms )
-    return set.intersection(f1Chroms, f2Chroms)
-
-def getNormFactors(nspace):
-    f1Cnts = [ ]
-    try:
-        for path in nspace.factor1bamfiles:
-            bamfile = pysam.Samfile(path, 'rb')
-            f1Cnts.append(bamfile.mapped)
-        f2Cnts = [ ]
-        for path in nspace.factor2bamfiles:
-            bamfile = pysam.Samfile(path, 'rb')
-            f2Cnts.append(bamfile.mapped)
-        mVal = max(f1Cnts+f2Cnts)
-        f1LNorm = [mVal/float(x) for x in f1Cnts]
-        f2LNorm = [mVal/float(x) for x in f2Cnts]
-    except ValueError:
-        seps = '*'*41
-        sys.exit('%s\n Make sure bamfiles are indexed--exiting\n%s' %
-                 (seps,seps))
-    return f1LNorm, f2LNorm
-
-def main():
-    """Main program execution
-
-    """
-    nspace = parseArgs()
-    valid_chroms = getValidChromosomes(nspace)
-    f1_lnorm, f2_lnorm = getNormFactors(nspace)
-    if not makeOutputDir(nspace):
-        sys.exit('Could not create directory: %s' % nspace.outdir)
-
-    writeStatus('Loading models', nspace.verbose)
-    gene_model = loadGeneModels(
-        nspace.genemodel,
-        verbose=nspace.verbose,
-        outdir=nspace.outdir,
+"""Main iDiffIR CLI for standalone differential intron-retention and exon-skipping analysis."""
+
+from __future__ import annotations
+
+import sys
+from argparse import ArgumentParser, Namespace
+from collections.abc import Sequence
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from iDiffIR.annotation import (
+    AnnotationCatalog,
+    load_annotations,
+    reconcile_assembly_declaration,
+    validate_reference_compatibility,
+)
+from iDiffIR.BamfileIO import BamPreflightSummary, validate_bam_inputs
+from iDiffIR.config import EventType, IDiffIRRunConfig, InferenceMode, MultipleTestMethod
+from iDiffIR.genomespy import export_genomespy_specs_batch
+from iDiffIR.IntronModel import ExonModel, IntronModel, makeModels
+from iDiffIR.observability import (
+    configure_observability,
+    emit_event,
+    emit_exception,
+    operation_span,
+)
+from iDiffIR.results import (
+    ExecutionStatus,
+    InferenceQualificationState,
+    QualificationNotice,
+    acquire_fresh_output_directory,
+    fullTexTable,
+    fullTexTableSE,
+    summary,
+    summarySE,
+    write_qualification_notice,
+    write_result_artifacts,
+    writeAll,
+    writeAllSE,
+    writeLists,
+)
+from iDiffIR.Stat import (
+    DegenerateNullInferenceError,
+    computeIRStatistics,
+    computeSEStatistics,
+)
+
+
+def fileList(raw: str) -> list[str]:
+    """Split a colon-separated path string into stripped path tokens."""
+    return [token.strip() for token in raw.strip().split(":") if token.strip()]
+
+
+def build_parser() -> ArgumentParser:
+    """Build the command-line parser for ``idiffir.py``."""
+    parser = ArgumentParser(description="Identify differentially expressed introns or exons.")
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        dest="verbose",
+        action="store_true",
+        default=False,
+        help="verbose status output to stderr [default: quiet]",
     )
-    writeStatus('Making reduced models', nspace.verbose)
-    gene_records = makeModels(
-        gene_model,
-        nspace.outdir,
-        verbose=nspace.verbose,
-        graphDirs=nspace.graphDirs,
-        graphDirsOnly=nspace.graphDirsOnly,
-        exonic=nspace.event == 'SE',
-        procs=nspace.procs,
+    parser.add_argument(
+        "-l",
+        "--factorlabel",
+        dest="factorlabels",
+        action="store",
+        nargs=2,
+        type=str,
+        default=["factor1", "factor2"],
+        help="factor labels, e.g. -l Mutant Wildtype",
+        metavar="FACTORLABEL",
     )
-    _dispatch(nspace.event)(gene_records, gene_model, nspace, valid_chroms, f1_lnorm, f2_lnorm)
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        dest="outdir",
+        action="store",
+        default="iDiffIR_output",
+        help=(
+            "single-run output directory path (fresh non-existent directory or preexisting "
+            "directory with no managed iDiffIR outputs; unrelated non-managed files are "
+            "permitted; exclusive ownership is acquired atomically before persistence) "
+            "[default: iDiffIR_output]"
+        ),
+    )
+    parser.add_argument(
+        "-k",
+        "--krange",
+        dest="krange",
+        action="store",
+        default=[2, 6],
+        type=int,
+        nargs=2,
+        help="kmin kmax pseudocount exponent range [default: 2 6]",
+    )
+    parser.add_argument(
+        "-c",
+        "--coverage",
+        dest="coverage",
+        action="store",
+        default=0.99,
+        type=float,
+        help="minimum covered fraction cutoff [default: 0.99]",
+    )
+    parser.add_argument(
+        "-d",
+        "--dexpThresh",
+        dest="dexpThresh",
+        action="store",
+        default=10.0,
+        type=float,
+        help="differential gene expression threshold [default: 10.0]",
+    )
+    parser.add_argument(
+        "-p",
+        "--procs",
+        dest="procs",
+        action="store",
+        default=1,
+        type=int,
+        help="number of worker processes [default: 1]",
+    )
+    parser.add_argument(
+        "-f",
+        "--fdrlevel",
+        dest="fdrlevel",
+        action="store",
+        default=0.05,
+        type=float,
+        help=(
+            "historical exploratory cutoff applied to uncalibrated historical adjusted values "
+            "(not a qualified FDR guarantee) [default: 0.05]"
+        ),
+    )
+    parser.add_argument(
+        "-m",
+        "--multTest",
+        dest="multTest",
+        choices=["BF", "BH", "QV"],
+        type=str,
+        default="QV",
+        help=(
+            "historical multiple-testing adjustment (BF, BH, QV; historical QV is preserved "
+            "for parity only and remains scientifically unqualified) [default: QV]"
+        ),
+    )
+    parser.add_argument(
+        "-e",
+        "--event",
+        choices=["IR", "SE"],
+        type=str,
+        default="IR",
+        help="event class to test (IR or SE) [default: IR]",
+    )
+    parser.add_argument(
+        "--assembly",
+        dest="reference_assembly",
+        type=str,
+        default="unspecified",
+        help="reference genome assembly identifier recorded in artifacts",
+    )
+    parser.add_argument(
+        "--no-artifacts",
+        dest="write_artifacts",
+        action="store_false",
+        default=True,
+        help=(
+            "skip writing schema 2.0.0 Parquet/manifest result artifacts "
+            "(qualification_notice.json is still always written)"
+        ),
+    )
+    parser.add_argument(
+        "--genomespy-spec",
+        dest="export_genomespy_specs",
+        action="store_true",
+        default=False,
+        help="export GenomeSpy 1.3.0 JSON locus specs for tested genes",
+    )
+    parser.add_argument(
+        "--inference-mode",
+        dest="inference_mode",
+        choices=[mode.value for mode in InferenceMode],
+        type=str,
+        default=InferenceMode.HISTORICAL_EXPLORATORY.value,
+        help=(
+            "explicit inference mode: historical_exploratory (default; unqualified historical "
+            "estimator, omits legacy discovery lists) or historical_reproduction (explicit "
+            "opt-in legacy parity reproduction emitting legacy discovery lists and LaTeX tables)"
+        ),
+    )
+    parser.add_argument(
+        "genemodel",
+        type=str,
+        help="gene model file: NAME.gtf[.gz] | NAME.gff3[.gz]",
+    )
+    parser.add_argument(
+        "factor1bamfiles",
+        type=fileList,
+        help="colon-separated BAM paths for factor 1 replicates",
+    )
+    parser.add_argument(
+        "factor2bamfiles",
+        type=fileList,
+        help="colon-separated BAM paths for factor 2 replicates",
+    )
+    return parser
+
+
+def parse_config(argv: Sequence[str] | None = None) -> IDiffIRRunConfig:
+    """Parse and Pydantic-validate CLI arguments."""
+    args = build_parser().parse_args(argv)
+    try:
+        return IDiffIRRunConfig(
+            genemodel=Path(args.genemodel),
+            factor1bamfiles=tuple(Path(p) for p in args.factor1bamfiles),
+            factor2bamfiles=tuple(Path(p) for p in args.factor2bamfiles),
+            outdir=Path(args.outdir),
+            factorlabels=(str(args.factorlabels[0]), str(args.factorlabels[1])),
+            krange=(int(args.krange[0]), int(args.krange[1])),
+            coverage=float(args.coverage),
+            dexp_thresh=float(args.dexpThresh),
+            procs=int(args.procs),
+            fdrlevel=float(args.fdrlevel),
+            mult_test=MultipleTestMethod(args.multTest),
+            event=EventType(args.event),
+            verbose=bool(args.verbose),
+            reference_assembly=str(args.reference_assembly),
+            write_artifacts=bool(args.write_artifacts),
+            export_genomespy_specs=bool(args.export_genomespy_specs),
+            inference_mode=InferenceMode(args.inference_mode),
+        )
+    except ValidationError as exc:
+        emit_exception("idiffir_invalid_arguments", exc)
+        raise ValueError(f"Argument Errors: {exc}") from exc
+
+
+def writeStatus(status: str, verbose: bool = False) -> None:
+    """Write a formatted status banner to stderr when ``verbose`` is True."""
+    if not verbose:
+        return
+    bar = "-" * (len(status) + 2)
+    sys.stderr.write(f"{bar}\n {status} \n{bar}\n")
+
+
+def _export_specs_if_requested(
+    manifest_path: Path,
+    gene_records: Sequence[IntronModel],
+    outdir: Path,
+    assembly: str,
+) -> None:
+    tested_gene_ids = [
+        gene.gid
+        for gene in gene_records
+        if gene.IRGTested or (isinstance(gene, ExonModel) and gene.SEGTested)
+    ]
+    if not tested_gene_ids:
+        return
+    export_genomespy_specs_batch(
+        manifest_path,
+        gene_ids=tested_gene_ids,
+        output_dir=outdir / "genomespy",
+        expected_assembly=assembly,
+        verify_hashes=True,
+    )
+
+
+def _persist_undefined_inference_bundle(
+    *,
+    config: IDiffIRRunConfig,
+    catalog: AnnotationCatalog,
+    gene_records: Sequence[IntronModel],
+    preflight: BamPreflightSummary,
+    error: DegenerateNullInferenceError,
+) -> Path | None:
+    """Durably persist undefined-inference diagnostics in the run's fresh output directory."""
+    manifest_path: Path | None = None
+    if config.write_artifacts or config.export_genomespy_specs:
+        manifest_path = write_result_artifacts(
+            catalog=catalog,
+            gene_records=gene_records,
+            config=config,
+            preflight=preflight,
+            artifact_dir=config.outdir / "artifacts",
+            execution_status=ExecutionStatus.UNDEFINED_INFERENCE,
+            inference_failure_reason=str(error),
+        )
+    write_qualification_notice(
+        config.outdir,
+        QualificationNotice(
+            inference_mode=config.inference_mode,
+            inference_qualification=InferenceQualificationState.UNDEFINED_DEGENERATE_NULL,
+            execution_status=ExecutionStatus.UNDEFINED_INFERENCE,
+            mult_test=config.mult_test,
+            event_type=config.event,
+            legacy_discovery_lists_written=False,
+            inference_failure_reason=str(error),
+            artifacts_manifest_path=str(manifest_path) if manifest_path is not None else None,
+        ),
+    )
+    return manifest_path
+
+
+def _run_analysis(
+    config: IDiffIRRunConfig,
+    catalog: AnnotationCatalog,
+    gene_records: Sequence[IntronModel],
+    nspace: Namespace,
+    preflight: BamPreflightSummary,
+) -> tuple[Path | None, int]:
+    a_vals = list(range(config.krange[0], config.krange[1] + 1))
+    lists_dir = config.outdir / "lists"
+    is_reproduction = config.inference_mode == InferenceMode.HISTORICAL_REPRODUCTION
+
+    try:
+        if config.event == EventType.IR:
+            writeStatus("Computing statistics", config.verbose)
+            computeIRStatistics(
+                gene_records,
+                nspace,
+                preflight.valid_chroms,
+                preflight.factor1_norm_factors,
+                preflight.factor2_norm_factors,
+            )
+            if is_reproduction:
+                summary_dict = summary(gene_records, a_vals, config.fdrlevel)
+                fullTexTable(summary_dict, lists_dir)
+                writeLists(summary_dict, lists_dir)
+            writeAll(gene_records, a_vals, lists_dir)
+        else:
+            se_records = [rec for rec in gene_records if isinstance(rec, ExonModel)]
+            writeStatus("Computing SE statistics", config.verbose)
+            computeSEStatistics(
+                se_records,
+                nspace,
+                preflight.valid_chroms,
+                preflight.factor1_norm_factors,
+                preflight.factor2_norm_factors,
+            )
+            if is_reproduction:
+                summary_dict_se = summarySE(se_records, a_vals, config.fdrlevel)
+                fullTexTableSE(summary_dict_se, lists_dir)
+            writeAllSE(se_records, a_vals, lists_dir)
+    except DegenerateNullInferenceError as deg_exc:
+        diag_manifest = _persist_undefined_inference_bundle(
+            config=config,
+            catalog=catalog,
+            gene_records=gene_records,
+            preflight=preflight,
+            error=deg_exc,
+        )
+        sys.stderr.write(f"[iDiffIR:undefined_inference] {deg_exc} manifest={diag_manifest}.\n")
+        return diag_manifest, 2
+
+    manifest_path: Path | None = None
+    if config.write_artifacts or config.export_genomespy_specs:
+        manifest_path = write_result_artifacts(
+            catalog=catalog,
+            gene_records=gene_records,
+            config=config,
+            preflight=preflight,
+            artifact_dir=config.outdir / "artifacts",
+        )
+        if config.export_genomespy_specs:
+            resolved_asm, _asm_src = reconcile_assembly_declaration(
+                caller_assembly=config.reference_assembly,
+                header_assembly=preflight.header_assembly,
+            )
+            _export_specs_if_requested(
+                manifest_path,
+                gene_records,
+                config.outdir,
+                resolved_asm,
+            )
+
+    exec_status = (
+        ExecutionStatus.COMPLETED_HISTORICAL_REPRODUCTION
+        if is_reproduction
+        else ExecutionStatus.COMPLETED_UNQUALIFIED_HISTORICAL_EXPLORATORY
+    )
+    write_qualification_notice(
+        config.outdir,
+        QualificationNotice(
+            inference_mode=config.inference_mode,
+            inference_qualification=InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY,
+            execution_status=exec_status,
+            mult_test=config.mult_test,
+            event_type=config.event,
+            legacy_discovery_lists_written=is_reproduction,
+            artifacts_manifest_path=str(manifest_path) if manifest_path is not None else None,
+        ),
+    )
+    return manifest_path, 0
+
+
+def _bootstrap_observability_safely() -> None:
+    try:
+        configure_observability()
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(
+            f"[observability] Bootstrap failed ({type(exc).__name__}); "
+            "continuing with observability disabled.\n"
+        )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Execute the standalone iDiffIR differential-splicing pipeline."""
+    _bootstrap_observability_safely()
+    try:
+        config = parse_config(argv)
+        nspace = config.to_namespace()
+        with operation_span(
+            "idiffir_run",
+            event=config.event.value,
+            procs=config.procs,
+            mult_test=config.mult_test,
+        ):
+            try:
+                preflight = validate_bam_inputs(config.factor1bamfiles, config.factor2bamfiles)
+                reconcile_assembly_declaration(
+                    caller_assembly=config.reference_assembly,
+                    header_assembly=preflight.header_assembly,
+                )
+            except ValueError as exc:
+                sys.exit(f"Invalid BAM input: {exc}")
+
+            try:
+                acquire_fresh_output_directory(config.outdir)
+            except ValueError as exc:
+                sys.exit(str(exc))
+            writeStatus("Loading models", config.verbose)
+            catalog = load_annotations(
+                config.genemodel,
+                outdir=config.outdir,
+                reference_assembly=config.reference_assembly,
+            )
+            try:
+                validate_reference_compatibility(
+                    catalog=catalog,
+                    reference_contigs=preflight.contig_lengths,
+                    source_label="BAM",
+                )
+            except ValueError as exc:
+                sys.exit(f"Incompatible reference/annotation coordinates: {exc}")
+            writeStatus("Making reduced models", config.verbose)
+            if config.inference_mode == InferenceMode.HISTORICAL_EXPLORATORY:
+                sys.stderr.write(
+                    "[iDiffIR:qualification] "
+                    f"mode={config.inference_mode.value} "
+                    "qualification=unqualified_historical_exploratory "
+                    f"mult_test={config.mult_test.value} "
+                    "qualified_significance_available=false\n"
+                )
+            gene_records = makeModels(
+                catalog,
+                config.outdir,
+                verbose=config.verbose,
+                exonic=config.event == EventType.SE,
+                procs=config.procs,
+                historical_se_flanks=(
+                    config.inference_mode == InferenceMode.HISTORICAL_REPRODUCTION
+                ),
+            )
+            _manifest_path, exit_code = _run_analysis(
+                config, catalog, gene_records, nspace, preflight
+            )
+            emit_event(
+                "idiffir_run_completed",
+                event=config.event.value,
+                gene_count=len(gene_records),
+                valid_chroms=len(preflight.valid_chroms),
+                exit_code=exit_code,
+            )
+        return exit_code
+    except Exception as exc:
+        emit_exception("idiffir_run_failed", exc)
+        raise
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
