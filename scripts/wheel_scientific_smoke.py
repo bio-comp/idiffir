@@ -15,6 +15,7 @@ to prove:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -26,6 +27,8 @@ import polars as pl
 import pysam
 
 import iDiffIR
+from iDiffIR.annotation import compute_file_sha256
+from iDiffIR.discovery_catalog import read_catalog
 from iDiffIR.results import load_result_bundle
 
 
@@ -96,6 +99,81 @@ def _build_deterministic_fixture(work_dir: Path) -> tuple[Path, Path, Path]:
     return gff, bam_f1, bam_f2
 
 
+def _discovery_smoke(work_dir: Path, venv_bin: Path, template: Path, gff: Path) -> None:
+    # Pin the same synthetic reference as the historical smoke. Explicit NH/XS
+    # tags on a separate fixture give the discovery policy independent truth.
+    fasta = work_dir / "reference.fa"
+    contigs = {"chr1": 1500, "chr_tiny": 10}
+    fasta.write_text("".join(f">{c}\n{'A' * n}\n" for c, n in contigs.items()))
+    bam = work_dir / "discovery.bam"
+    with (
+        pysam.AlignmentFile(str(template), "rb") as old,
+        pysam.AlignmentFile(str(bam), "wb", template=old) as out,
+    ):
+        for record in old:
+            record.set_tag("NH", 1)
+            record.set_tag("XS", "+", "A")
+            out.write(record)
+    pysam.index(str(bam))
+    bai = Path(str(bam) + ".bai")
+    plan = {
+        "schema_version": "1.0.0",
+        "reference": {
+            "assembly": "wheel_qual_v1",
+            "fasta": fasta.name,
+            "fasta_sha256": compute_file_sha256(fasta),
+            "contigs": [
+                {"id": c, "length": n, "sha256": hashlib.sha256(b"A" * n).hexdigest()}
+                for c, n in contigs.items()
+            ],
+        },
+        "annotation": {
+            "path": gff.name,
+            "sha256": compute_file_sha256(gff),
+            "assembly": "wheel_qual_v1",
+            "release": "toy-wheel",
+        },
+        "samples": [
+            {
+                "sample_id": "lib1",
+                "library_id": "lib1",
+                "specimen_id": "spec1",
+                "role": "discovery",
+                "bam": bam.name,
+                "bam_sha256": compute_file_sha256(bam),
+                "index": bai.name,
+                "index_sha256": compute_file_sha256(bai),
+                "aligner": "synthetic",
+                "alignment_provenance": "constructed wheel fixture",
+            }
+        ],
+        "policy": {
+            "min_anchor": 8,
+            "min_observations": 2,
+            "min_specimens": 1,
+            "min_mapq": 20,
+            "strand": "xs",
+            "unique_mapping": "nh1",
+        },
+    }
+    manifest = work_dir / "discovery.json"
+    manifest.write_text(json.dumps(plan))
+    output = work_dir / "catalog"
+    command = str(venv_bin / "idiffir-discover")
+    for args in ([command, "build", str(manifest), str(output)], [command, "verify", str(output)]):
+        subprocess.run(args, cwd=work_dir, check=True)
+    meta, frames = read_catalog(output)
+    loci = (
+        frames["events"]
+        .sort("start0")
+        .select("start0", "end0", "strand", "annotated", "alignment_discovered")
+    )
+    if loci.rows() != [(100, 200, "+", True, True), (600, 700, "+", True, True)]:
+        raise RuntimeError(f"Unexpected frozen discovery loci: {loci}")
+    if sorted(frames["support"]["passing"]) != [12, 12] or meta.tables["associations"].rows != 2:
+        raise RuntimeError("Unexpected installed discovery counts or memberships")
+
+
 def run_wheel_scientific_smoke(*, forbidden_source_root: Path | None = None) -> None:
     """Verify the installed wheel end-to-end on a deterministic scientific fixture."""
     if importlib.util.find_spec("iDiffIR.SpliceGrapher") is not None:
@@ -115,6 +193,7 @@ def run_wheel_scientific_smoke(*, forbidden_source_root: Path | None = None) -> 
     with tempfile.TemporaryDirectory(prefix="idiffir_wheel_sci_") as tmp_dir:
         work_dir = Path(tmp_dir)
         gff, bam_f1, bam_f2 = _build_deterministic_fixture(work_dir)
+        _discovery_smoke(work_dir, venv_bin, bam_f1, gff)
         out_dir = work_dir / "out"
 
         subprocess.run(

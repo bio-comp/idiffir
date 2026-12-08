@@ -36,6 +36,7 @@ dependencies = [
 ]
 
 [project.scripts]
+idiffir-discover = "scripts.discover:main"
 "idiffir.py" = "scripts.idiffir:main"
 "getDepths.py" = "scripts.getDepths:main"
 "convertSam.py" = "scripts.convertSam:main"
@@ -43,6 +44,8 @@ dependencies = [
 "get_intron_expression.py" = "scripts.get_intron_expression:main"
 "train_splice_site_svm.py" = "scripts.train_splice_site_svm:main"
 "idiffir-genomespy" = "scripts.export_genomespy_spec:main"
+
+[tool.hatch.build.hooks.custom]
 
 [tool.hatch.build.targets.wheel]
 packages = ["iDiffIR", "scripts"]
