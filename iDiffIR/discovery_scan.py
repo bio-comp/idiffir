@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 import gffutils
 import pysam
@@ -16,7 +18,6 @@ from iDiffIR.annotation import (
     _GENE_FEATURE_TYPES,
     _TRANSCRIPT_FEATURE_TYPES,
     _extract_parent_ids,
-    _open_gffutils_db,
     _validate_feature_bounds,
 )
 from iDiffIR.BamfileIO import REFERENCE_MATCH_OPS, STRAND_TAG, CigarOp
@@ -368,23 +369,23 @@ def annotate(plan: DiscoveryPlan, root: Path, result: Observations) -> None:
     if annotation is None:
         return
     path = verified_input(root, annotation.path, annotation.sha256)
-    try:
-        db = _open_gffutils_db(path, db_path=root / "features.sqlite", infer_genes=False)
-    except gffutils.exceptions.EmptyInputError:
-        return
+    # The native parser detects GTF/GFF3 dialects, decompresses gzip and stops
+    # at embedded FASTA. Each iteration streams the immutable snapshot anew.
+    source = gffutils.iterators.DataIterator(str(path))
     aliases = plan.reference.aliases()
     genes: dict[str, tuple[str, Strand]] = {}
     models: dict[str, _Transcript] = {}
-    try:
-        for feature in db.all_features():
+    with closing(cast(Generator[gffutils.Feature], iter(source))) as declarations:
+        for feature in declarations:
             contig, strand = _locate(feature, aliases)
             result.annotation_contigs[str(feature.seqid)] = contig.id
             _declare(feature, contig, strand, genes, models)
-        for feature in db.all_features():
+    if not result.annotation_contigs:
+        return
+    with closing(cast(Generator[gffutils.Feature], iter(source))) as segments:
+        for feature in segments:
             if str(feature.featuretype).lower() in _EXON_FEATURE_TYPES:
                 contig, strand = _locate(feature, aliases)
                 _add_exon(feature, contig, strand, models, result.annotation_audit)
-    finally:
-        db.conn.close()
     for tx, model in models.items():
         _associate(tx, model, genes, result)

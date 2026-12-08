@@ -505,3 +505,74 @@ def test_eligible_record_budget_across_strands_and_overlapping_skips(tmp_path: P
         (product / "manifest.json").write_text(sealed.model_dump_json())
         with pytest.raises(ValueError, match="Joint locus"):
             read_catalog(product)
+
+
+@pytest.mark.parametrize(
+    ("body", "compressed"),
+    [
+        ("", False),
+        ("##gff-version 3\n", False),
+        ("# header only\n##sequence-region chrToy 1 300\n", True),
+        ("##gff-version 3\n##FASTA\n>chrToy\nAAAA\n", True),
+    ],
+)
+def test_featureless_annotation_closes_resources(
+    tmp_path: Path, body: str, compressed: bool
+) -> None:
+    import gc
+    import gzip
+    import warnings
+
+    data = plan(tmp_path, [(92, "8M20N8M")])
+    annotate(tmp_path, data, body)
+    if compressed:
+        gz = tmp_path / "release.gff3.gz"
+        gz.write_bytes(gzip.compress(body.encode(), mtime=0))
+        data["annotation"].update(path=gz.name, sha256=digest(gz.read_bytes()))
+    gc.collect()
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always", ResourceWarning)
+        output = tmp_path / "out"
+        build_catalog(request(tmp_path, data), output)
+        meta, frames = read_catalog(output)
+        gc.collect()
+    assert [str(w.message) for w in recorded if issubclass(w.category, ResourceWarning)] == []
+    assert meta.annotation_contigs == {}
+    assert frames["events"]["annotation_match"].to_list() == ["absent_from_release"]
+
+
+@pytest.mark.parametrize("suffix", ["gff3", "gtf"])
+def test_compressed_annotation_features_and_invalid_coordinates(
+    tmp_path: Path, suffix: str
+) -> None:
+    import gzip
+
+    data = plan(tmp_path, [])
+    attrs = 'gene_id "G"; transcript_id "T";'
+    text = (
+        gff("mRNA", "ID=T")
+        if suffix == "gff3"
+        else "\n".join(
+            f"chrToy\ts\texon\t{a}\t{b}\t.\t+\t.\t{attrs}" for a, b in [(81, 100), (121, 140)]
+        )
+        + "\n"
+    )
+    path = tmp_path / ("release." + suffix + ".gz")
+    for invalid in [False, True]:
+        body = text.replace("\t81\t", "\t0\t") if invalid else text
+        path.write_bytes(gzip.compress(body.encode(), mtime=0))
+        data["annotation"] = dict(
+            path=path.name,
+            sha256=digest(path.read_bytes()),
+            assembly="fixture:toy-v1",
+            release="test",
+        )
+        if invalid:
+            with pytest.raises(ValueError, match="coordinates"):
+                build_catalog(request(tmp_path, data), tmp_path / "invalid")
+            assert not (tmp_path / "invalid").exists()
+        else:
+            out = tmp_path / "valid"
+            build_catalog(request(tmp_path, data), out)
+            _, frames = read_catalog(out)
+            assert frames["events"].select("start0", "end0").rows() == [(100, 120)]
