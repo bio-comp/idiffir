@@ -46,8 +46,19 @@ from iDiffIR.annotation import (
 from iDiffIR.annotation import (
     safe_write_text as safe_write_text,
 )
-from iDiffIR.BamfileIO import BamPreflightSummary, getDepthsFromBamfiles
-from iDiffIR.config import EventType, IDiffIRRunConfig, InferenceMode
+from iDiffIR.BamfileIO import BamPreflightSummary, SampleBamPreflight, getDepthsFromBamfiles
+from iDiffIR.config import (
+    EventType,
+    IDiffIRRunConfig,
+    InferenceMode,
+    MultipleTestMethod,
+    reject_bool_numeric,
+    validate_coverage_value,
+    validate_dexp_thresh_value,
+    validate_fdrlevel_value,
+    validate_krange_value,
+    validate_procs_value,
+)
 from iDiffIR.IntronModel import ExonModel, IntronModel
 
 ARTIFACT_SCHEMA_VERSION: Literal["2.0.0"] = "2.0.0"
@@ -65,6 +76,22 @@ ESTIMATOR_LIMITATIONS: tuple[str, ...] = (
     "pseudocount followed by minimum selection across krange lacks overall error control.",
 )
 
+SUPPORTED_ESTIMATOR_VERSIONS: frozenset[str] = frozenset({ESTIMATOR_VERSION})
+_REQUIRED_HISTORICAL_LIMITATION_CODES: tuple[str, ...] = (
+    "SCI-01",
+    "SCI-02",
+    "SCI-03",
+    "SCI-04",
+    "SCI-05",
+)
+_TESTED_REASONS: frozenset[str] = frozenset({"tested"})
+_UNTESTED_REASONS: frozenset[str] = frozenset(
+    {
+        "below_coverage_threshold",
+        "no_eligible_introns",
+        "no_eligible_se_events",
+    }
+)
 _UNASSESSABLE_REASONS: frozenset[str] = frozenset(
     {
         "chrom_not_in_valid_bams",
@@ -170,8 +197,45 @@ def _validate_execution_state_contract(
         )
 
 
+def _validate_estimator_contract(
+    *,
+    estimator_version: str,
+    estimator_limitations: tuple[str, ...],
+    context_label: str,
+) -> None:
+    """Reject unknown estimator identities and missing required scientific limitations."""
+    if estimator_version not in SUPPORTED_ESTIMATOR_VERSIONS:
+        raise ValueError(
+            f"{context_label} declares unsupported estimator_version {estimator_version!r}; "
+            f"supported historical estimator versions: {sorted(SUPPORTED_ESTIMATOR_VERSIONS)}."
+        )
+    if not estimator_limitations or any(not entry.strip() for entry in estimator_limitations):
+        raise ValueError(
+            f"{context_label} must declare non-empty estimator_limitations for "
+            f"estimator_version='{estimator_version}'."
+        )
+    if estimator_version == ESTIMATOR_VERSION:
+        missing_codes = [
+            code
+            for code in _REQUIRED_HISTORICAL_LIMITATION_CODES
+            if not any(code in entry for entry in estimator_limitations)
+        ]
+        if missing_codes:
+            raise ValueError(
+                f"{context_label} estimator_limitations for '{estimator_version}' is missing "
+                f"required limitation disclosures: {missing_codes}."
+            )
+
+
 class QualificationNotice(BaseModel):
-    """Standalone machine-readable qualification notice written even under ``--no-artifacts``."""
+    """Standalone machine-readable qualification notice written even under ``--no-artifacts``.
+
+    ``legacy_discovery_lists_written`` records whether legacy reproduction discovery
+    outputs were written for the run: ``allDIR*.txt`` / ``upDIR*.txt`` / ``downDIR*.txt``
+    and ``dirTable.tex`` for ``IR``, or ``dirTableSE.tex`` for ``SE``. It must be
+    ``True`` only for ``completed_historical_reproduction`` runs and ``False`` for
+    ``completed_unqualified_historical_exploratory`` and ``undefined_inference`` runs.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -181,7 +245,7 @@ class QualificationNotice(BaseModel):
     inference_qualification: InferenceQualificationState
     execution_status: ExecutionStatus
     qualified_significance_available: Literal[False] = False
-    mult_test: str = Field(min_length=1)
+    mult_test: MultipleTestMethod
     event_type: EventType
     legacy_discovery_lists_written: bool
     legacy_discovery_lists_policy: str = "confined_to_historical_reproduction_mode"
@@ -191,6 +255,11 @@ class QualificationNotice(BaseModel):
 
     @model_validator(mode="after")
     def _validate_notice_state(self) -> QualificationNotice:
+        _validate_estimator_contract(
+            estimator_version=self.estimator_version,
+            estimator_limitations=self.estimator_limitations,
+            context_label="QualificationNotice",
+        )
         _validate_execution_state_contract(
             inference_mode=self.inference_mode,
             execution_status=self.execution_status,
@@ -199,6 +268,14 @@ class QualificationNotice(BaseModel):
             qualified_significance_available=self.qualified_significance_available,
             context_label="QualificationNotice",
         )
+        expected_legacy = self.execution_status == ExecutionStatus.COMPLETED_HISTORICAL_REPRODUCTION
+        if self.legacy_discovery_lists_written != expected_legacy:
+            raise ValueError(
+                "QualificationNotice legacy_discovery_lists_written="
+                f"{self.legacy_discovery_lists_written} is inconsistent with "
+                f"execution_status='{self.execution_status.value}' "
+                f"(expected {expected_legacy})."
+            )
         return self
 
 
@@ -293,6 +370,64 @@ def validate_fresh_output_directory(outdir: Path) -> None:
             f"outputs ({listed}). Each analysis run requires a fresh or empty output directory "
             "to prevent mixing outputs across generations; choose a new -o/--output-dir."
         )
+
+
+def acquire_fresh_output_directory(outdir: Path) -> Path:
+    """Validate and atomically claim exclusive single-run ownership of ``outdir``.
+
+    Fresh non-existent directories and preexisting directories containing no
+    managed iDiffIR outputs (including genuinely empty directories; unrelated
+    non-managed files are permitted) are accepted. Exclusive ownership is
+    established via an atomic ``mkdir(exist_ok=False)`` on ``outdir / "lists"``
+    before any scientific persistence begins, so concurrent invocations cannot
+    interleave outputs or overwrite a winning run's evidence.
+    """
+    validate_fresh_output_directory(outdir)
+
+    if not outdir.exists():
+        outdir.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            outdir.mkdir(parents=False, exist_ok=False)
+        except FileExistsError:
+            pass
+
+    if outdir.is_symlink():
+        raise ValueError(f"Unsafe output directory: refusing to write inside symlink '{outdir}'.")
+    if not outdir.is_dir():
+        raise ValueError(
+            f"Output path '{outdir}' already exists and is not a directory. "
+            "Select a fresh or empty output directory."
+        )
+
+    lists_dir = outdir / "lists"
+    if lists_dir.is_symlink():
+        raise ValueError(
+            f"Unsafe output directory: refusing to write inside symlink '{lists_dir}'."
+        )
+    try:
+        lists_dir.mkdir(parents=False, exist_ok=False)
+    except FileExistsError as exc:
+        raise ValueError(
+            f"Output directory reuse refused: '{outdir}' already has an active or completed "
+            "iDiffIR run (exclusive 'lists/' ownership could not be acquired). Each analysis "
+            "run requires a fresh output directory without managed iDiffIR outputs; choose a "
+            "new -o/--output-dir."
+        ) from exc
+
+    other_managed = [
+        label
+        for entry in outdir.iterdir()
+        if entry.name != "lists" and (label := _is_managed_top_level_entry(entry)) is not None
+    ]
+    if other_managed:
+        lists_dir.rmdir()
+        listed = ", ".join(sorted(set(other_managed)))
+        raise ValueError(
+            f"Output directory reuse refused: '{outdir}' already contains managed iDiffIR "
+            f"outputs ({listed}). Each analysis run requires a fresh output directory without "
+            "managed iDiffIR outputs; choose a new -o/--output-dir."
+        )
+    return lists_dir
 
 
 def _validate_hex_sha256(value: str, *, field_name: str) -> str:
@@ -505,15 +640,34 @@ class RunParametersSnapshot(BaseModel):
     dexp_thresh: float
     procs: int
     fdrlevel: float
-    mult_test: str
+    mult_test: MultipleTestMethod
     event: EventType
+
+    @field_validator("coverage", "dexp_thresh", "fdrlevel", mode="before")
+    @classmethod
+    def _reject_bool_floats(cls, value: object, info: object) -> object:
+        field_name = getattr(info, "field_name", "float_field")
+        return reject_bool_numeric(value, field_name=str(field_name))
+
+    @field_validator("procs", mode="before")
+    @classmethod
+    def _reject_bool_procs(cls, value: object) -> object:
+        return reject_bool_numeric(value, field_name="procs")
+
+    @field_validator("factorlabels")
+    @classmethod
+    def _validate_factorlabels(cls, value: tuple[str, str]) -> tuple[str, str]:
+        if not value[0].strip() or not value[1].strip():
+            raise ValueError("factorlabels must contain two non-empty labels.")
+        return value
 
     @model_validator(mode="after")
     def _validate_params(self) -> RunParametersSnapshot:
-        if self.krange[0] > self.krange[1]:
-            raise ValueError(f"Invalid krange {self.krange}: kmin must be <= kmax.")
-        if not math.isfinite(self.fdrlevel) or not (0.0 < self.fdrlevel <= 1.0):
-            raise ValueError(f"fdrlevel must be finite in (0, 1], got {self.fdrlevel}.")
+        validate_krange_value(self.krange)
+        validate_coverage_value(self.coverage)
+        validate_dexp_thresh_value(self.dexp_thresh)
+        validate_procs_value(self.procs)
+        validate_fdrlevel_value(self.fdrlevel)
         return self
 
 
@@ -586,6 +740,11 @@ class ResultArtifactManifest(BaseModel):
                 f"Manifest event_type '{self.event_type.value}' conflicts with "
                 f"parameters.event '{self.parameters.event.value}'."
             )
+        _validate_estimator_contract(
+            estimator_version=self.estimator_version,
+            estimator_limitations=self.estimator_limitations,
+            context_label="Manifest",
+        )
         _validate_execution_state_contract(
             inference_mode=self.inference_mode,
             execution_status=self.execution_status,
@@ -1186,17 +1345,23 @@ def _collect_coverage_and_junction_rows(
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     cov_rows: list[dict[str, object]] = []
     jct_rows: list[dict[str, object]] = []
-    f1_count = len(config.factor1bamfiles)
-    f1_samples = samples[:f1_count]
-    f2_samples = samples[f1_count:]
+    f1_samples = [s for s in samples if s.condition_id == "factor1"]
+    f2_samples = [s for s in samples if s.condition_id == "factor2"]
+    f1_paths = tuple(Path(s.bam_path) for s in f1_samples)
+    f2_paths = tuple(Path(s.bam_path) for s in f2_samples)
+    if (
+        tuple(Path(p).resolve() for p in config.factor1bamfiles) != f1_paths
+        or tuple(Path(p).resolve() for p in config.factor2bamfiles) != f2_paths
+    ):
+        raise ValueError(
+            "Config BAM paths do not match bound SampleProvenance paths during coverage collection."
+        )
 
     for gene in gene_records:
         if gene.chrom not in valid_chroms:
             continue
         contig_len = contig_lengths[gene.chrom]
-        f1_depths, f2_depths, f1_juncs, f2_juncs = getDepthsFromBamfiles(
-            gene, config.factor1bamfiles, config.factor2bamfiles
-        )
+        f1_depths, f2_depths, f1_juncs, f2_juncs = getDepthsFromBamfiles(gene, f1_paths, f2_paths)
         for rep_idx, sample in enumerate(f1_samples):
             cov_rows.extend(_run_length_encode_depths(gene, sample, f1_depths[rep_idx].tolist()))
             for (rel_s, rel_e), count in sorted(f1_juncs[rep_idx].items()):
@@ -1374,42 +1539,81 @@ def _write_parquet_table(
     )
 
 
+def _bind_factor_samples(
+    *,
+    factor_id: ConditionId,
+    condition_label: str,
+    config_paths: Sequence[Path],
+    preflight_samples: Sequence[SampleBamPreflight],
+    preflight_norms: Sequence[float],
+) -> list[SampleProvenance]:
+    """Bind ordered config BAM paths to preflight sample identities and SHA-256 digests.
+
+    Verifies sample counts, factor assignment, replicate ordering, exact resolved path
+    identity, and current on-disk SHA-256 correspondence against preflight metadata
+    before combining provenance with alignment-derived coverage/junction evidence.
+    This binds configuration and preflight alignment sources; it does not claim to
+    authenticate externally fabricated in-memory gene-record statistics.
+    """
+    if len(config_paths) != len(preflight_samples) or len(config_paths) != len(preflight_norms):
+        raise ValueError(
+            f"Sample count mismatch for {factor_id}: config declares {len(config_paths)} BAM(s), "
+            f"preflight declares {len(preflight_samples)} sample(s) and "
+            f"{len(preflight_norms)} norm factor(s)."
+        )
+    bound: list[SampleProvenance] = []
+    for rep_idx, (cfg_path, sample, norm) in enumerate(
+        zip(config_paths, preflight_samples, preflight_norms, strict=True), start=1
+    ):
+        cfg_resolved = Path(cfg_path).resolve()
+        pre_resolved = Path(sample.path).resolve()
+        if cfg_resolved != pre_resolved:
+            raise ValueError(
+                f"Sample identity mismatch for {factor_id}_rep{rep_idx}: config path "
+                f"'{cfg_resolved}' does not match preflight path '{pre_resolved}'."
+            )
+        if not cfg_resolved.is_file():
+            raise ValueError(f"Sample BAM missing for {factor_id}_rep{rep_idx}: '{cfg_resolved}'.")
+        observed_sha = compute_file_sha256(cfg_resolved)
+        if observed_sha != sample.sha256:
+            raise ValueError(
+                f"Sample SHA-256 fingerprint mismatch for {factor_id}_rep{rep_idx} "
+                f"('{cfg_resolved}'): observed '{observed_sha}' != preflight '{sample.sha256}'."
+            )
+        bound.append(
+            SampleProvenance(
+                sample_id=f"{factor_id}_rep{rep_idx}",
+                condition_id=factor_id,
+                condition_label=condition_label,
+                replicate_index=rep_idx,
+                bam_path=str(pre_resolved),
+                bam_sha256=sample.sha256,
+                mapped_reads=sample.mapped_reads,
+                library_norm_factor=norm,
+            )
+        )
+    return bound
+
+
 def _build_sample_provenance(
     config: IDiffIRRunConfig,
     preflight: BamPreflightSummary,
 ) -> list[SampleProvenance]:
-    samples: list[SampleProvenance] = []
-    for rep_idx, (sample, norm) in enumerate(
-        zip(preflight.factor1_samples, preflight.factor1_norm_factors, strict=True), start=1
-    ):
-        samples.append(
-            SampleProvenance(
-                sample_id=f"factor1_rep{rep_idx}",
-                condition_id="factor1",
-                condition_label=config.factorlabels[0],
-                replicate_index=rep_idx,
-                bam_path=str(sample.path.resolve()),
-                bam_sha256=sample.sha256,
-                mapped_reads=sample.mapped_reads,
-                library_norm_factor=norm,
-            )
-        )
-    for rep_idx, (sample, norm) in enumerate(
-        zip(preflight.factor2_samples, preflight.factor2_norm_factors, strict=True), start=1
-    ):
-        samples.append(
-            SampleProvenance(
-                sample_id=f"factor2_rep{rep_idx}",
-                condition_id="factor2",
-                condition_label=config.factorlabels[1],
-                replicate_index=rep_idx,
-                bam_path=str(sample.path.resolve()),
-                bam_sha256=sample.sha256,
-                mapped_reads=sample.mapped_reads,
-                library_norm_factor=norm,
-            )
-        )
-    return samples
+    f1 = _bind_factor_samples(
+        factor_id="factor1",
+        condition_label=config.factorlabels[0],
+        config_paths=config.factor1bamfiles,
+        preflight_samples=preflight.factor1_samples,
+        preflight_norms=preflight.factor1_norm_factors,
+    )
+    f2 = _bind_factor_samples(
+        factor_id="factor2",
+        condition_label=config.factorlabels[1],
+        config_paths=config.factor2bamfiles,
+        preflight_samples=preflight.factor2_samples,
+        preflight_norms=preflight.factor2_norm_factors,
+    )
+    return [*f1, *f2]
 
 
 _BUNDLE_FILENAMES: tuple[str, ...] = (
@@ -1652,7 +1856,7 @@ def write_result_artifacts(
                 dexp_thresh=config.dexp_thresh,
                 procs=config.procs,
                 fdrlevel=config.fdrlevel,
-                mult_test=config.mult_test.value,
+                mult_test=config.mult_test,
                 event=config.event,
             ),
             population=PopulationSummary(
@@ -2016,9 +2220,10 @@ def _validate_tested_row_qualification(
         raise ValueError(
             f"Tested event '{ev_id}' is forbidden under execution_status='undefined_inference'."
         )
-    if reason_s == "degenerate_zero_variance_null":
+    if reason_s not in _TESTED_REASONS:
         raise ValueError(
-            f"Tested event '{ev_id}' cannot carry status_reason='degenerate_zero_variance_null'."
+            f"Tested event '{ev_id}' has invalid status_reason='{reason_s}'; "
+            f"expected one of {sorted(_TESTED_REASONS)}."
         )
     if qual_s != InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY.value:
         raise ValueError(
@@ -2032,6 +2237,11 @@ def _validate_unassessable_row_qualification(
     reason_s: str,
     qual_s: str,
 ) -> None:
+    if reason_s not in _UNASSESSABLE_REASONS:
+        raise ValueError(
+            f"Unassessable event '{ev_id}' has invalid status_reason='{reason_s}'; "
+            f"expected one of {sorted(_UNASSESSABLE_REASONS)}."
+        )
     if reason_s == "degenerate_zero_variance_null":
         if qual_s != InferenceQualificationState.UNDEFINED_DEGENERATE_NULL.value:
             raise ValueError(
@@ -2077,6 +2287,11 @@ def _validate_event_qualification_row(
     if status_s == EventStatus.TESTED.value:
         _validate_tested_row_qualification(manifest, ev_id, reason_s, qual_s)
     elif status_s == EventStatus.UNTESTED.value:
+        if reason_s not in _UNTESTED_REASONS:
+            raise ValueError(
+                f"Untested event '{ev_id}' has invalid status_reason='{reason_s}'; "
+                f"expected one of {sorted(_UNTESTED_REASONS)}."
+            )
         if qual_s != InferenceQualificationState.UNASSESSABLE.value:
             raise ValueError(
                 f"Untested event '{ev_id}' must declare inference_qualification='unassessable', "
@@ -2140,6 +2355,7 @@ def _validate_population_consistency(
         "z_score",
         "log2_fold_change",
         "mean_log2_expression",
+        "statistic",
         "best_pseudocount_a",
     ]
     for row in events_df.select(cols).iter_rows():
@@ -2155,6 +2371,7 @@ def _validate_population_consistency(
             z_val,
             fc_val,
             exp_val,
+            stat_val,
             best_a,
         ) = row
         ev_s, status_s, reason_s, qual_s = (
@@ -2177,7 +2394,7 @@ def _validate_population_consistency(
         crossed_flag = bool(hist_crossed)
         if status_s == EventStatus.TESTED.value:
             tested += 1
-            if any(v is None for v in (p_val, adj_val, z_val, fc_val, exp_val, best_a)):
+            if any(v is None for v in (p_val, adj_val, z_val, fc_val, exp_val, stat_val, best_a)):
                 raise ValueError(
                     f"Tested event '{ev_s}' is missing required statistical measurements."
                 )

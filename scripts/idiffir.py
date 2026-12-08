@@ -37,11 +37,11 @@ from iDiffIR.results import (
     ExecutionStatus,
     InferenceQualificationState,
     QualificationNotice,
+    acquire_fresh_output_directory,
     fullTexTable,
     fullTexTableSE,
     summary,
     summarySE,
-    validate_fresh_output_directory,
     write_qualification_notice,
     write_result_artifacts,
     writeAll,
@@ -89,8 +89,10 @@ def build_parser() -> ArgumentParser:
         action="store",
         default="iDiffIR_output",
         help=(
-            "fresh or empty single-run output directory path; reuse of directories containing "
-            "managed iDiffIR outputs is refused fail-closed [default: iDiffIR_output]"
+            "single-run output directory path (fresh non-existent directory or preexisting "
+            "directory with no managed iDiffIR outputs; unrelated non-managed files are "
+            "permitted; exclusive ownership is acquired atomically before persistence) "
+            "[default: iDiffIR_output]"
         ),
     )
     parser.add_argument(
@@ -300,7 +302,7 @@ def _persist_undefined_inference_bundle(
             inference_mode=config.inference_mode,
             inference_qualification=InferenceQualificationState.UNDEFINED_DEGENERATE_NULL,
             execution_status=ExecutionStatus.UNDEFINED_INFERENCE,
-            mult_test=config.mult_test.value,
+            mult_test=config.mult_test,
             event_type=config.event,
             legacy_discovery_lists_written=False,
             inference_failure_reason=str(error),
@@ -319,7 +321,6 @@ def _run_analysis(
 ) -> tuple[Path | None, int]:
     a_vals = list(range(config.krange[0], config.krange[1] + 1))
     lists_dir = config.outdir / "lists"
-    lists_dir.mkdir(parents=True, exist_ok=True)
     is_reproduction = config.inference_mode == InferenceMode.HISTORICAL_REPRODUCTION
 
     try:
@@ -394,7 +395,7 @@ def _run_analysis(
             inference_mode=config.inference_mode,
             inference_qualification=InferenceQualificationState.UNQUALIFIED_HISTORICAL_EXPLORATORY,
             execution_status=exec_status,
-            mult_test=config.mult_test.value,
+            mult_test=config.mult_test,
             event_type=config.event,
             legacy_discovery_lists_written=is_reproduction,
             artifacts_manifest_path=str(manifest_path) if manifest_path is not None else None,
@@ -423,7 +424,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "idiffir_run",
             event=config.event.value,
             procs=config.procs,
-            mult_test=config.mult_test.value,
+            mult_test=config.mult_test,
         ):
             try:
                 preflight = validate_bam_inputs(config.factor1bamfiles, config.factor2bamfiles)
@@ -435,10 +436,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.exit(f"Invalid BAM input: {exc}")
 
             try:
-                validate_fresh_output_directory(config.outdir)
+                acquire_fresh_output_directory(config.outdir)
             except ValueError as exc:
                 sys.exit(str(exc))
-            (config.outdir / "lists").mkdir(parents=True, exist_ok=True)
             writeStatus("Loading models", config.verbose)
             catalog = load_annotations(
                 config.genemodel,

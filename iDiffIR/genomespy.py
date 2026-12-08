@@ -334,7 +334,7 @@ def build_locus_genomespy_spec_from_bundle(
         f"qualification={manifest.inference_qualification.value} | "
         f"qualified_significance={qual_status} | "
         f"historical_limitations={len(manifest.estimator_limitations)}"
-        f"(mult_test={manifest.parameters.mult_test};qv_unqualified)"
+        f"(mult_test={manifest.parameters.mult_test.value};qv_unqualified)"
     )
     description = (
         f"iDiffIR {manifest.idiffir_version} ({manifest.estimator_version}) | "

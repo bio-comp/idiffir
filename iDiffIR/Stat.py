@@ -15,6 +15,7 @@ strict typing and explicit per-event tested/untested/unassessable status trackin
 
 from __future__ import annotations
 
+import math
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -554,14 +555,19 @@ class DegenerateNullInferenceError(ValueError):
 def _mark_degenerate_null_events(
     tested_flags: list[list[bool]],
     event_reasons: list[list[str]] | None,
+    z_out: list[list[list[float]]],
+    p_out: list[list[list[float]]],
+    q_out: list[list[list[float]]],
 ) -> None:
-    if event_reasons is None:
-        return
     for g_idx, flags in enumerate(tested_flags):
         for e_idx, is_tested in enumerate(flags):
+            if e_idx < len(z_out[g_idx]):
+                z_out[g_idx][e_idx].clear()
+                p_out[g_idx][e_idx].clear()
+                q_out[g_idx][e_idx].clear()
             if not is_tested:
                 continue
-            if e_idx < len(event_reasons[g_idx]):
+            if event_reasons is not None and e_idx < len(event_reasons[g_idx]):
                 event_reasons[g_idx][e_idx] = "degenerate_zero_variance_null"
             flags[e_idx] = False
 
@@ -587,17 +593,22 @@ def _score_population_for_pseudocount(
     ]
     if not values:
         return
-    mu = float(numpy.mean(values))
-    sigma = float(numpy.std(values))
-    if sigma == 0.0:
-        _mark_degenerate_null_events(tested_flags, event_reasons)
+    # Exact mathematical constant-population check (no arbitrary epsilon or rounded-std reliance):
+    # IEEE 754 floating-point mean/variance rounding can produce nonzero numpy.std() even when
+    # every observed statistic is identical (e.g. [0.1, 0.1, 0.1] -> std ~ 1.3878e-17).
+    first_val = values[0]
+    is_exact_constant = math.isfinite(first_val) and all(v == first_val for v in values)
+    mu = first_val if is_exact_constant else float(numpy.mean(values))
+    sigma = 0.0 if is_exact_constant else float(numpy.std(values))
+    if is_exact_constant or sigma == 0.0:
+        _mark_degenerate_null_events(tested_flags, event_reasons, z_out, p_out, q_out)
         raise DegenerateNullInferenceError(
             f"Cannot compute Z-scores for zero-variance {label} statistic population "
             f"(tested_events={len(values)}, pseudocount={pseudocount}).",
             label=label,
             tested_events=len(values),
             pseudocount=pseudocount,
-            observed_statistic=values[0],
+            observed_statistic=first_val,
             mean=mu,
             std=sigma,
         )

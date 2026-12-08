@@ -53,7 +53,8 @@ DEFAULT_SCRUB_PATTERNS: tuple[str, ...] = (
 )
 
 
-def _reject_bool_numeric(value: object, *, field_name: str) -> object:
+def reject_bool_numeric(value: object, *, field_name: str) -> object:
+    """Reject boolean values where a numeric execution parameter is required."""
     if isinstance(value, bool):
         raise ValueError(f"'{field_name}' must be a numeric value, not bool")
     return value
@@ -62,6 +63,46 @@ def _reject_bool_numeric(value: object, *, field_name: str) -> object:
 def _require_finite_float(value: float, *, field_name: str) -> float:
     if not math.isfinite(value):
         raise ValueError(f"'{field_name}' must be a finite number")
+    return value
+
+
+def validate_coverage_value(value: float) -> float:
+    """Validate historical minimum covered fraction in ``[0.0, 1.0]``."""
+    _require_finite_float(value, field_name="coverage")
+    if value < 0.0 or value > 1.0:
+        raise ValueError("coverage must be between 0.0 and 1.0 inclusive")
+    return value
+
+
+def validate_dexp_thresh_value(value: float) -> float:
+    """Validate finite strictly positive differential gene expression threshold."""
+    _require_finite_float(value, field_name="dexp_thresh")
+    if value <= 0.0:
+        raise ValueError("dexp_thresh must be > 0.0")
+    return value
+
+
+def validate_fdrlevel_value(value: float) -> float:
+    """Validate finite historical cutoff threshold in ``(0.0, 1.0]``."""
+    _require_finite_float(value, field_name="fdrlevel")
+    if value <= 0.0 or value > 1.0:
+        raise ValueError("fdrlevel must be in (0.0, 1.0]")
+    return value
+
+
+def validate_procs_value(value: int) -> int:
+    """Validate worker process count ``>= 1``."""
+    if value < 1:
+        raise ValueError("procs must be >= 1")
+    return value
+
+
+def validate_krange_value(value: tuple[int, int]) -> tuple[int, int]:
+    """Validate pseudocount exponent range ``kmin <= kmax``."""
+    if isinstance(value[0], bool) or isinstance(value[1], bool):
+        raise ValueError("'krange' entries must be integers, not bool")
+    if value[0] > value[1]:
+        raise ValueError("krange start must be <= krange end")
     return value
 
 
@@ -108,50 +149,37 @@ class IDiffIRRunConfig(BaseModel):
     @classmethod
     def _reject_bool_for_floats(cls, value: object, info: object) -> object:
         field_name = getattr(info, "field_name", "float_field")
-        return _reject_bool_numeric(value, field_name=str(field_name))
+        return reject_bool_numeric(value, field_name=str(field_name))
 
     @field_validator("procs", mode="before")
     @classmethod
     def _reject_bool_for_procs(cls, value: object) -> object:
-        return _reject_bool_numeric(value, field_name="procs")
+        return reject_bool_numeric(value, field_name="procs")
 
     @field_validator("coverage")
     @classmethod
     def _validate_coverage(cls, value: float) -> float:
-        _require_finite_float(value, field_name="coverage")
-        if value < 0.0 or value > 1.0:
-            raise ValueError("coverage must be between 0.0 and 1.0 inclusive")
-        return value
+        return validate_coverage_value(value)
 
     @field_validator("dexp_thresh")
     @classmethod
     def _validate_dexp_thresh(cls, value: float) -> float:
-        _require_finite_float(value, field_name="dexp_thresh")
-        if value <= 0.0:
-            raise ValueError("dexp_thresh must be > 0.0")
-        return value
+        return validate_dexp_thresh_value(value)
 
     @field_validator("fdrlevel")
     @classmethod
     def _validate_fdrlevel(cls, value: float) -> float:
-        _require_finite_float(value, field_name="fdrlevel")
-        if value <= 0.0 or value > 1.0:
-            raise ValueError("fdrlevel must be in (0.0, 1.0]")
-        return value
+        return validate_fdrlevel_value(value)
 
     @field_validator("procs")
     @classmethod
     def _validate_procs(cls, value: int) -> int:
-        if value < 1:
-            raise ValueError("procs must be >= 1")
-        return value
+        return validate_procs_value(value)
 
     @field_validator("krange")
     @classmethod
     def _validate_krange(cls, value: tuple[int, int]) -> tuple[int, int]:
-        if value[0] > value[1]:
-            raise ValueError("krange start must be <= krange end")
-        return value
+        return validate_krange_value(value)
 
     @field_validator("genemodel")
     @classmethod
