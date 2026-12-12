@@ -10,7 +10,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn, TypedDict
 
 import logfire
 import pysam
@@ -33,7 +33,50 @@ def _digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def _plan(root: Path) -> dict[str, Any]:
+class _ContigFixture(TypedDict):
+    id: str
+    length: int
+    sha256: str
+    aliases: list[str]
+
+
+class _ReferenceFixture(TypedDict):
+    assembly: str
+    fasta: str
+    fasta_sha256: str
+    contigs: list[_ContigFixture]
+
+
+class _PolicyFixture(TypedDict):
+    strand: Literal["unstranded"]
+    min_mapq: int
+    unique_mapping: Literal["nh1"]
+    min_observations: int
+    min_specimens: int
+    min_anchor: int
+
+
+class _SampleFixture(TypedDict):
+    sample_id: str
+    library_id: str
+    specimen_id: str
+    role: Literal["discovery"]
+    bam: str
+    bam_sha256: str
+    index: str
+    index_sha256: str
+    aligner: str
+    alignment_provenance: str
+
+
+class _PlanFixture(TypedDict):
+    schema_version: Literal["1.0.0"]
+    reference: _ReferenceFixture
+    policy: _PolicyFixture
+    samples: list[_SampleFixture]
+
+
+def _plan(root: Path) -> _PlanFixture:
     fasta = root / "ref.fa"
     fasta.write_text(">toy\n" + "A" * 300 + "\n")
     bam = root / "sample.bam"
@@ -84,9 +127,9 @@ def _plan(root: Path) -> dict[str, Any]:
     }
 
 
-def _request(root: Path, data: dict[str, Any] | None = None) -> Path:
+def _request(root: Path) -> Path:
     path = root / "request.json"
-    path.write_text(json.dumps(_plan(root) if data is None else data))
+    path.write_text(json.dumps(_plan(root)))
     return path
 
 
@@ -473,31 +516,52 @@ def test_catalog_identity_is_invariant_across_enabled_disabled_and_broken_diagno
         def log(self, *_args: object, **_kwargs: object) -> NoReturn:
             raise RuntimeError("injected event sink failure")
 
+    previous_logger = observability._active_logger
+    previous_bootstrap_disabled = observability._bootstrap_disabled
     request = _request(tmp_path)
     manifests = []
     logical_tables = []
-    for name, logger in (
-        ("enabled", logfire.DEFAULT_LOGFIRE_INSTANCE),
-        ("disabled", None),
-        ("broken", BrokenLogger()),
-    ):
-        monkeypatch.setattr(
-            observability,
-            "configure_observability",
-            lambda *_args, _logger=logger, **_kwargs: _logger,
-        )
-        output = tmp_path / name
-        _invoke(monkeypatch, ["build", str(request), str(output)])
-        assert capsys.readouterr().out.endswith("\n")
-        manifest, tables = read_catalog(output)
-        manifests.append(manifest)
-        logical_tables.append(
-            {table: (frame.schema, frame.to_dicts()) for table, frame in tables.items()}
-        )
+    try:
+        # Establish an already-configured logger independently of test order.
+        monkeypatch.setattr(observability, "_active_logger", logfire.DEFAULT_LOGFIRE_INSTANCE)
+        monkeypatch.setattr(observability, "_bootstrap_disabled", False)
+        broken_logger = BrokenLogger()
+        for name, configured_logger, active_logger, bootstrap_disabled in (
+            (
+                "enabled",
+                logfire.DEFAULT_LOGFIRE_INSTANCE,
+                logfire.DEFAULT_LOGFIRE_INSTANCE,
+                False,
+            ),
+            ("disabled", None, None, True),
+            ("broken", broken_logger, broken_logger, False),
+        ):
+            monkeypatch.setattr(
+                observability,
+                "configure_observability",
+                lambda *_args, _logger=configured_logger, **_kwargs: _logger,
+            )
+            monkeypatch.setattr(observability, "_active_logger", active_logger)
+            monkeypatch.setattr(observability, "_bootstrap_disabled", bootstrap_disabled)
+            output = tmp_path / name
+            _invoke(monkeypatch, ["build", str(request), str(output)])
+            assert capsys.readouterr().out.endswith("\n")
+            manifest, tables = read_catalog(output)
+            manifests.append(manifest)
+            logical_tables.append(
+                {table: (frame.schema, frame.to_dicts()) for table, frame in tables.items()}
+            )
+            assert len(_events(capfire, _COMPLETED)) == 1
 
-    assert len({manifest.catalog_id for manifest in manifests}) == 1
-    assert logical_tables[0] == logical_tables[1] == logical_tables[2]
-    assert len(_events(capfire, _COMPLETED)) == 1
+        assert len({manifest.catalog_id for manifest in manifests}) == 1
+        assert logical_tables[0] == logical_tables[1] == logical_tables[2]
+        assert len(_events(capfire, _COMPLETED)) == 1
+    finally:
+        monkeypatch.setattr(observability, "_active_logger", previous_logger)
+        monkeypatch.setattr(observability, "_bootstrap_disabled", previous_bootstrap_disabled)
+
+    assert observability._active_logger is previous_logger
+    assert observability._bootstrap_disabled == previous_bootstrap_disabled
 
 
 def test_observability_console_output_defaults_and_explicit_stream(
