@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -160,9 +161,87 @@ def _discovery_smoke(work_dir: Path, venv_bin: Path, template: Path, gff: Path) 
     manifest.write_text(json.dumps(plan))
     output = work_dir / "catalog"
     command = str(venv_bin / "idiffir-discover")
-    for args in ([command, "build", str(manifest), str(output)], [command, "verify", str(output)]):
-        subprocess.run(args, cwd=work_dir, check=True)
+    quiet_env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("IDIFFIR_", "LOGFIRE_", "OTEL_"))
+    }
+    quiet_env["IDIFFIR_CONSOLE_LOGGING"] = "false"
+    invocations = [
+        [command, "build", str(manifest), str(output)],
+        [command, "verify", str(output)],
+    ]
+    completed = [
+        subprocess.run(
+            args,
+            cwd=work_dir,
+            env=quiet_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for args in invocations
+    ]
+    if any(result.returncode != 0 for result in completed):
+        raise RuntimeError(f"Installed discovery command failed: {completed}")
     meta, frames = read_catalog(output)
+    for result in completed:
+        if result.stdout != meta.catalog_id + "\n" or result.stderr:
+            raise RuntimeError(f"Unexpected installed discovery output: {result}")
+
+    before_conflict = {path.name: path.read_bytes() for path in output.iterdir()}
+    conflict = subprocess.run(
+        invocations[0],
+        cwd=work_dir,
+        env=quiet_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    after_conflict = {path.name: path.read_bytes() for path in output.iterdir()}
+    if (
+        conflict.returncode != 1
+        or conflict.stdout
+        or "Output already exists" not in conflict.stderr
+        or after_conflict != before_conflict
+    ):
+        raise RuntimeError(f"Installed discovery no-replace contract failed: {conflict}")
+
+    console_env = dict(quiet_env)
+    console_env.update(
+        IDIFFIR_CONSOLE_LOGGING="true",
+        LOGFIRE_TOKEN="pylf_v1_fake_do_not_export",
+        LOGFIRE_SEND_TO_LOGFIRE="true",
+        OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:9",
+        OTEL_TRACES_EXPORTER="otlp",
+    )
+    console_output = work_dir / "console-catalog"
+    console_commands = [
+        [command, "build", str(manifest), str(console_output)],
+        [command, "verify", str(console_output)],
+    ]
+    for args in console_commands:
+        result = subprocess.run(
+            args,
+            cwd=work_dir,
+            env=console_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if (
+            result.returncode != 0
+            or result.stdout != meta.catalog_id + "\n"
+            or result.stderr.count("idiffir_discovery_completed") != 1
+            or "idiffir_discovery_failed" in result.stderr
+        ):
+            raise RuntimeError(f"Installed discovery console diagnostics failed: {result}")
+    console_meta, console_frames = read_catalog(console_output)
+    if console_meta.catalog_id != meta.catalog_id or any(
+        not console_frames[name].equals(frame) for name, frame in frames.items()
+    ):
+        raise RuntimeError("Console diagnostics changed installed discovery science or identity")
+
     loci = (
         frames["events"]
         .sort("start0")

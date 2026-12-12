@@ -14,7 +14,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from types import TracebackType
-from typing import Literal
+from typing import Literal, TextIO
 
 import logfire
 from logfire import ConsoleOptions, ScrubbingOptions
@@ -87,6 +87,7 @@ def configure_observability(
     *,
     local: bool = False,
     fail_open: bool = True,
+    console_output: TextIO | None = None,
 ) -> logfire.Logfire | None:
     """Configure Logfire explicitly with non-exporting defaults and bootstrap isolation."""
     global _active_logger, _bootstrap_disabled
@@ -95,7 +96,9 @@ def configure_observability(
         resolved = settings if settings is not None else ObservabilitySettings()
         min_level = _to_logfire_level(resolved.log_level)
         console_cfg: ConsoleOptions | Literal[False] = (
-            ConsoleOptions(min_log_level=min_level) if resolved.console_logging else False
+            ConsoleOptions(min_log_level=min_level, output=console_output)
+            if resolved.console_logging
+            else False
         )
         scrubbing_cfg = ScrubbingOptions(extra_patterns=list(resolved.scrub_extra_patterns))
         send_flag: bool = bool(resolved.send_to_logfire)
@@ -170,15 +173,18 @@ def emit_exception(
     exc: BaseException,
     *,
     logger: logfire.Logfire | None = None,
+    include_error_message: bool = True,
     **fields: object,
 ) -> None:
     """Record a consequential failure event while preserving original exception semantics."""
+    error_fields: dict[str, object] = {"error_type": type(exc).__name__}
+    if include_error_message:
+        error_fields["error_message"] = str(exc)
     emit_event(
         event_name,
         level=LogLevel.ERROR,
         logger=logger,
-        error_type=type(exc).__name__,
-        error_message=str(exc),
+        **error_fields,
         **fields,
     )
 

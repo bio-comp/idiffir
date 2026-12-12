@@ -9,6 +9,12 @@ idiffir-discover verify frozen-catalog
 
 Both commands print the catalog ID. Build requires a new destination and atomically publishes after reading back all four tables. Verify checks the published bundle offline. The Python interface is `iDiffIR.discovery_catalog.read_catalog(Path("frozen-catalog"))`, returning a validated manifest and a dictionary of Polars DataFrames.
 
+## Operation diagnostics
+
+Successful operations emit one `idiffir_discovery_completed` event with `command` (`build` or `verify`) and the verified `catalog_id`. Failed operations emit one `idiffir_discovery_failed` event with `command` and `error_type`; raw exception messages are kept on human-readable stderr rather than duplicated into structured fields, and failures before a catalog is verified do not invent a catalog ID. Help and usage errors are not scientific operations and emit neither terminal event. Event emission is non-exporting by default and failure-isolated: disabled or broken diagnostics do not change command output, artifacts, exceptions, or exit status.
+
+Set `IDIFFIR_CONSOLE_LOGGING=true` to render these structured events locally. Discovery console diagnostics go to stderr, leaving stdout as exactly the catalog ID and newline on success and empty on expected failure. `LOGFIRE_*` and OTLP environment settings cannot enable export unless `IDIFFIR_SEND_TO_LOGFIRE=true` is explicitly configured; no collector is required.
+
 ## Declare the inputs
 
 Paths resolve relative to the study JSON. Use the exact FASTA, BAM and BAI/CSI file SHA-256 values and the SHA-256 of each contig's uppercase sequence bytes (without FASTA formatting). The following template uses angle-bracket placeholders. Policy numbers illustrate a synthetic study. Select and record thresholds before examining held-out data.
