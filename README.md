@@ -55,6 +55,7 @@ git config core.hooksPath .githooks
 ### CLI Interfaces & Retired Legacy Scripts
 
 **Retained / Modernized CLIs:**
+- `idiffir-discover` — Build and independently verify a frozen short-read intron candidate catalog from a pinned reference, discovery BAMs and optional GTF/GFF3. [Discovery inputs and interpretation](docs/discovery.md).
 - `idiffir.py` — Differential IR / SE analysis in a fresh/empty single-run output directory, always writing `qualification_notice.json`, writing schema `2.0.0` Parquet/manifest artifacts (`artifacts/`) unless `--no-artifacts` is set, confining legacy discovery lists (`allDIR*.txt`, `dirTable*.tex`) to `--inference-mode historical_reproduction`, exiting with code `2` on undefined degenerate-null inference, and optionally exporting GenomeSpy specs via `--genomespy-spec` (requires explicit `--assembly`).
 - `idiffir-genomespy` (`scripts/export_genomespy_spec.py`) — Export a GenomeSpy 1.3.0 JSON locus spec from a validated `artifacts/manifest.json`.
 - `get_gene_expression.py` — Per-gene and retained-intron expression summaries.
