@@ -29,7 +29,8 @@ import pysam
 
 import iDiffIR
 from iDiffIR.annotation import compute_file_sha256
-from iDiffIR.discovery_catalog import read_catalog
+from iDiffIR.discovery_catalog import CatalogManifest, read_catalog
+from iDiffIR.measurement_bundle import read_measurements
 from iDiffIR.results import load_result_bundle
 
 
@@ -100,7 +101,9 @@ def _build_deterministic_fixture(work_dir: Path) -> tuple[Path, Path, Path]:
     return gff, bam_f1, bam_f2
 
 
-def _discovery_smoke(work_dir: Path, venv_bin: Path, template: Path, gff: Path) -> None:
+def _discovery_smoke(
+    work_dir: Path, venv_bin: Path, template: Path, gff: Path
+) -> tuple[Path, CatalogManifest]:
     # Pin the same synthetic reference as the historical smoke. Explicit NH/XS
     # tags on a separate fixture give the discovery policy independent truth.
     fasta = work_dir / "reference.fa"
@@ -251,6 +254,112 @@ def _discovery_smoke(work_dir: Path, venv_bin: Path, template: Path, gff: Path) 
         raise RuntimeError(f"Unexpected frozen discovery loci: {loci}")
     if sorted(frames["support"]["passing"]) != [12, 12] or meta.tables["associations"].rows != 2:
         raise RuntimeError("Unexpected installed discovery counts or memberships")
+    return output, meta
+
+
+def _measurement_smoke(
+    work_dir: Path, venv_bin: Path, catalog: Path, catalog_manifest: CatalogManifest
+) -> None:
+    source = work_dir / "discovery.bam"
+    bam = work_dir / "measurement.bam"
+    with (
+        pysam.AlignmentFile(str(source), "rb") as old,
+        pysam.AlignmentFile(str(bam), "wb", template=old) as out,
+    ):
+        for index, record in enumerate(old):
+            record.query_name = f"measurement-{index}"
+            out.write(record)
+    pysam.index(str(bam))
+    bai = Path(str(bam) + ".bai")
+    sample = {
+        "sample_id": "held-out-library",
+        "specimen_id": "held-out-specimen",
+        "library_id": "held-out-preparation",
+        "role": "held_out",
+        "bam": bam.name,
+        "bam_sha256": compute_file_sha256(bam),
+        "index": bai.name,
+        "index_sha256": compute_file_sha256(bai),
+        "aligner": "synthetic",
+        "alignment_provenance": "renamed literal wheel records",
+    }
+    plan = {
+        "schema_version": "1.0.0",
+        "expected_catalog_id": catalog_manifest.catalog_id,
+        "reference": catalog_manifest.inputs.reference.model_dump(mode="json"),
+        "samples": [sample],
+        "policy": {
+            "strand": "unstranded",
+            "count_unit": "alignment_record",
+            "unique_mapping": "nh1",
+            "min_mapq": 20,
+            "min_skip_anchor": 8,
+            "min_boundary_anchor": 1,
+            "min_informative_records": 1,
+        },
+    }
+    request = work_dir / "measurement.json"
+    request.write_text(json.dumps(plan), encoding="utf-8")
+    output = work_dir / "measurements"
+    quiet_env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("IDIFFIR_", "LOGFIRE_", "OTEL_"))
+    }
+    quiet_env["IDIFFIR_CONSOLE_LOGGING"] = "false"
+    command = str(venv_bin / "idiffir-measure")
+    built = subprocess.run(
+        [command, "build", str(catalog), str(request), str(output)],
+        cwd=work_dir,
+        env=quiet_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if built.returncode or built.stderr:
+        raise RuntimeError(f"Installed measurement build failed: {built}")
+    measurement_id = built.stdout.strip()
+    verified = subprocess.run(
+        [command, "verify", str(output), "--expected-id", measurement_id],
+        cwd=work_dir,
+        env=quiet_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if (verified.returncode, verified.stdout, verified.stderr) != (0, built.stdout, ""):
+        raise RuntimeError(f"Installed measurement verify failed: {verified}")
+    meta, tables = read_measurements(output, expected_id=measurement_id)
+    if meta.measurement_id != measurement_id:
+        raise RuntimeError("Installed measurement identity disagreement")
+    expected = {
+        "raw_skips": 12,
+        "passing_skips": 12,
+        "left_crossings": 0,
+        "right_crossings": 0,
+        "complete_spans": 0,
+        "informative_records": 12,
+        "body_length": 100,
+        "assessed_bases": 100,
+        "effective_bases": 80,
+    }
+    expected_aligned = {100: 1600, 600: 160}
+    for row in tables["evidence"].sort("start0").to_dicts():
+        expected["aligned_read_bases"] = expected_aligned[row["start0"]]
+        if {key: row[key] for key in expected} != expected:
+            raise RuntimeError(f"Unexpected installed measurement cell: {row}")
+    if tables["coverage"].group_by("family_id").len().sort("family_id")["len"].to_list() != [3, 3]:
+        raise RuntimeError("Installed measurement depth runs are not canonical")
+    substituted = subprocess.run(
+        [command, "verify", str(output), "--expected-id", "0" * 64],
+        cwd=work_dir,
+        env=quiet_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if substituted.returncode != 1 or substituted.stdout:
+        raise RuntimeError(f"Installed measurement substitution was accepted: {substituted}")
 
 
 def run_wheel_scientific_smoke(*, forbidden_source_root: Path | None = None) -> None:
@@ -272,7 +381,8 @@ def run_wheel_scientific_smoke(*, forbidden_source_root: Path | None = None) -> 
     with tempfile.TemporaryDirectory(prefix="idiffir_wheel_sci_") as tmp_dir:
         work_dir = Path(tmp_dir)
         gff, bam_f1, bam_f2 = _build_deterministic_fixture(work_dir)
-        _discovery_smoke(work_dir, venv_bin, bam_f1, gff)
+        catalog, catalog_manifest = _discovery_smoke(work_dir, venv_bin, bam_f1, gff)
+        _measurement_smoke(work_dir, venv_bin, catalog, catalog_manifest)
         out_dir = work_dir / "out"
 
         subprocess.run(
