@@ -50,6 +50,7 @@ MEASUREMENT_SCHEMAS: dict[str, dict[str, type[pl.DataType]]] = {
         "sample_id": pl.String,
         "availability": pl.String,
         "support": pl.String,
+        "adequacy": pl.String,
         "reason": pl.String,
         "attribution_status": pl.String,
         "strand_specific_channels": pl.Int64,
@@ -67,6 +68,7 @@ MEASUREMENT_SCHEMAS: dict[str, dict[str, type[pl.DataType]]] = {
         "end0": pl.Int64,
         "availability": pl.String,
         "support": pl.String,
+        "adequacy": pl.String,
         "reason": pl.String,
         "raw_skips": pl.Int64,
         "passing_skips": pl.Int64,
@@ -85,6 +87,7 @@ MEASUREMENT_SCHEMAS: dict[str, dict[str, type[pl.DataType]]] = {
         "body_length": pl.Int64,
         "assessed_bases": pl.Int64,
         "effective_bases": pl.Int64,
+        "covered_bases": pl.Int64,
         "mean_depth": pl.Float64,
     },
     "coverage": {
@@ -220,12 +223,15 @@ class MeasurementManifest(Contract):
 
 
 def measurement_identity(manifest: MeasurementManifest) -> str:
-    record = manifest.model_dump(mode="json", exclude={"measurement_id", "tables"})
+    record = manifest.model_dump(mode="json", exclude={"measurement_id", "tables", "catalog_files"})
     record["tables"] = {name: receipt.logical_sha256 for name, receipt in manifest.tables.items()}
     return canonical_hash(record)
 
 
 def logical_digest(frame: pl.DataFrame) -> str:
+    # Work telemetry is physically hashed but deliberately outside logical identity.
+    if "whole_file_hashes" in frame.columns and "file_opens" in frame.columns:
+        frame = frame.drop(["whole_file_hashes", "file_opens"])
     return canonical_hash([frame.columns, frame.rows()])
 
 

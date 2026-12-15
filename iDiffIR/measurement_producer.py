@@ -29,28 +29,65 @@ from iDiffIR.measurement_contract import (
     logical_digest,
     measurement_identity,
 )
-from iDiffIR.measurement_scan import Family, FamilyAccumulator, sweep_sample
+from iDiffIR.measurement_scan import Family, FamilyAccumulator, OperationReceipt, sweep_sample
 
 
-def _copy_verified(root: Path, declared: str, expected: str, target: Path) -> str:
+def _measured_digest(path: Path, operations: OperationReceipt) -> str:
+    value = compute_file_sha256(path)
+    operations.digest()
+    return value
+
+
+def _copy_verified(
+    root: Path,
+    declared: str,
+    expected: str,
+    target: Path,
+    operations: OperationReceipt | None = None,
+) -> str:
     source = root / declared
-    if compute_file_sha256(source) != expected:
+    actual = (
+        _measured_digest(source, operations)
+        if operations is not None
+        else compute_file_sha256(source)
+    )
+    if actual != expected:
         raise ValueError(f"SHA-256 mismatch for {source}")
     shutil.copyfile(source, target)
-    if compute_file_sha256(target) != expected:
+    copied = (
+        _measured_digest(target, operations)
+        if operations is not None
+        else compute_file_sha256(target)
+    )
+    if copied != expected:
         raise ValueError(f"Input changed during snapshot for {source}")
     return target.name
 
 
-def _snapshot(plan: MeasurementPlan, request_root: Path, scratch: Path) -> MeasurementPlan:
+def _snapshot(
+    plan: MeasurementPlan,
+    request_root: Path,
+    scratch: Path,
+    operations: dict[str, OperationReceipt],
+) -> MeasurementPlan:
     fasta = _copy_verified(
         request_root, plan.reference.fasta, plan.reference.fasta_sha256, scratch / "reference.fa"
     )
     samples = []
     for index, sample in enumerate(plan.samples):
-        bam = _copy_verified(request_root, sample.bam, sample.bam_sha256, scratch / f"{index}.bam")
+        bam = _copy_verified(
+            request_root,
+            sample.bam,
+            sample.bam_sha256,
+            scratch / f"{index}.bam",
+            operations[sample.sample_id],
+        )
         index_name = _copy_verified(
-            request_root, sample.index, sample.index_sha256, scratch / f"{index}.index"
+            request_root,
+            sample.index,
+            sample.index_sha256,
+            scratch / f"{index}.index",
+            operations[sample.sample_id],
         )
         samples.append(sample.model_copy(update={"bam": bam, "index": index_name}))
     return plan.model_copy(
@@ -67,6 +104,8 @@ def _executable() -> MeasurementExecutable:
     paths = sorted(
         {
             *package.glob("measurement*.py"),
+            package / "annotation.py",
+            package / "BamfileIO.py",
             package / "discovery.py",
             package / "discovery_catalog.py",
             package / "discovery_contract.py",
@@ -129,9 +168,9 @@ def _families(catalog_tables: Tables) -> tuple[Family, ...]:
     )
 
 
-def _state(row: Row, minimum: int) -> tuple[str, str, str]:
+def _state(row: Row, minimum: int) -> tuple[str, str, str, str | None]:
     if row["channel_mask_counts"] is None:
-        return "missing_contig", "missing", "missing_contig"
+        return "missing_contig", "missing", "missing_contig", None
     observed_zero = not any(
         row[name]
         for name in (
@@ -145,10 +184,10 @@ def _state(row: Row, minimum: int) -> tuple[str, str, str]:
         )
     )
     if observed_zero:
-        return "present", "observed_zero", "observed_zero"
+        return "present", "observed_zero", "observed_zero", "insufficient"
     if cast(int, row["informative_records"]) < minimum:
-        return "present", "insufficient", "below_min_informative_records"
-    return "present", "sufficient", "adequate"
+        return "present", "insufficient", "below_min_informative_records", "insufficient"
+    return "present", "sufficient", "adequate", "sufficient"
 
 
 def _complete_cells(
@@ -190,6 +229,7 @@ def _complete_cells(
                         "aligned_read_bases",
                         "assessed_bases",
                         "effective_bases",
+                        "covered_bases",
                         "mean_depth",
                     )
                 },
@@ -202,11 +242,12 @@ def _complete_cells(
             completed_runs.extend(zero_runs)
         elif family.family_id not in run_keys:
             raise ValueError("Measured family lacks complete depth runs")
-        availability, support, reason = _state(row, minimum)
+        availability, support, reason, adequacy = _state(row, minimum)
         row.update(
             sample_id=sample_id,
             availability=availability,
             support=support,
+            adequacy=adequacy,
             reason=reason,
         )
         completed.append(row)
@@ -231,18 +272,20 @@ def _assessments(catalog_tables: Tables, evidence: list[Row]) -> list[Row]:
                     "sample_id": sample_id,
                     "availability": state["availability"],
                     "support": state["support"],
+                    "adequacy": state["adequacy"],
                     "reason": state["reason"],
                     "attribution_status": "pooled_unstranded_null_strand_channels",
                     "strand_specific_channels": None,
                     "transcript_donor": None,
                     "transcript_acceptor": None,
                     "annotation_context": "exon_overlap_antisense_and_alternative_ends_unassessed",
-                    "opposite_strand_ambiguity": len(strands[cast(str, family_id)] - {"."}) > 1
-                    or (
-                        "." in strands[cast(str, family_id)]
-                        and len(strands[cast(str, family_id)]) > 1
+                    "opposite_strand_ambiguity": {"+", "-"} <= strands[cast(str, family_id)],
+                    "shared_endpoints": any(
+                        other["event_id"] != event["event_id"]
+                        and other["contig"] == event["contig"]
+                        and (other["start0"] == event["start0"] or other["end0"] == event["end0"])
+                        for other in catalog_tables["events"].iter_rows(named=True)
                     ),
-                    "shared_endpoints": len(strands[cast(str, family_id)]) > 1,
                 }
             )
     return rows
@@ -290,10 +333,13 @@ def build_measurements(request: Path, catalog: Path, target: Path) -> Measuremen
     rows: dict[str, list[Row]] = {name: [] for name in MEASUREMENT_SCHEMAS}
     with TemporaryDirectory(prefix="idiffir-measurement-inputs-") as tmp:
         scratch = Path(tmp)
-        snapshot = _snapshot(plan, request.parent, scratch)
+        operations = {sample.sample_id: OperationReceipt() for sample in plan.samples}
+        snapshot = _snapshot(plan, request.parent, scratch, operations)
         md5s = verify_fasta(snapshot.reference, scratch)
         for declared, sample in zip(plan.samples, snapshot.samples, strict=True):
-            sweep = sweep_sample(snapshot, sample, scratch, families, md5s)
+            sweep = sweep_sample(
+                snapshot, sample, scratch, families, md5s, operations[sample.sample_id]
+            )
             sweep.sample_row.update(bam=declared.bam, index=declared.index)
             evidence, coverage = _complete_cells(
                 families,

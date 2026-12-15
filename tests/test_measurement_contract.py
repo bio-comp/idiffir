@@ -170,7 +170,8 @@ def test_present_zero_missing_contig_and_empty_catalog(tmp_path: Path) -> None:
         "observed_zero",
         "observed_zero",
     )
-    assert row["aligned_read_bases"] == row["effective_bases"] == 0
+    assert row["aligned_read_bases"] == row["covered_bases"] == 0
+    assert row["effective_bases"] == 20
     assert tables["coverage"].select("start0", "end0", "depth").rows() == [(100, 120, 0)]
 
     partial = tmp_path / "partial"

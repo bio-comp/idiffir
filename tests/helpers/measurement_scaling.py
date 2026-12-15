@@ -6,18 +6,23 @@ import argparse
 import json
 import resource
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import Any, cast
 
 import pysam
 
+import iDiffIR.measurement as scalar_module
 from iDiffIR.discovery import build_catalog
 from iDiffIR.measurement import (
     HISTORICAL_READ_ELIGIBILITY_POLICY,
     measure_sample_intron_evidence,
 )
 from iDiffIR.measurement_bundle import read_measurements
-from iDiffIR.measurement_producer import build_measurements
+from iDiffIR.measurement_contract import MeasurementPlan
+from iDiffIR.measurement_producer import _measured_digest, build_measurements
+from iDiffIR.measurement_scan import OperationReceipt, _open_bam
 from tests.helpers.measurement_fixtures import digest
 
 
@@ -113,9 +118,40 @@ def _receipt(elapsed: float) -> dict[str, Any]:
     }
 
 
-def producer(root: Path) -> dict[str, Any]:
+def producer(root: Path, *, extra_work: bool = False) -> dict[str, object]:
     before = time.perf_counter()
-    manifest = build_measurements(root / "samples.json", root / "catalog", root / "measurements")
+    if extra_work:
+        import iDiffIR.measurement_producer as producer_module
+
+        original_snapshot = producer_module._snapshot
+
+        def injected_snapshot(
+            plan: MeasurementPlan,
+            request_root: Path,
+            scratch: Path,
+            operations: dict[str, OperationReceipt],
+        ) -> MeasurementPlan:
+            for sample_id, receipt in operations.items():
+                _measured_digest(request_root / f"{sample_id}.bam", receipt)
+                with _open_bam(
+                    request_root / f"{sample_id}.bam",
+                    request_root / f"{sample_id}.bam.bai",
+                    receipt,
+                ):
+                    pass
+            return original_snapshot(plan, request_root, scratch, operations)
+
+        producer_module._snapshot = injected_snapshot
+        try:
+            manifest = build_measurements(
+                root / "samples.json", root / "catalog", root / "measurements"
+            )
+        finally:
+            producer_module._snapshot = original_snapshot
+    else:
+        manifest = build_measurements(
+            root / "samples.json", root / "catalog", root / "measurements"
+        )
     elapsed = time.perf_counter() - before
     _, tables = read_measurements(root / "measurements")
     audit = tables["audit"].to_dicts()
@@ -139,8 +175,79 @@ def _runs(depths: tuple[int, ...], start: int) -> list[tuple[int, int, int]]:
     return result
 
 
-def oracle(root: Path) -> dict[str, Any]:
+class _CountingStream:
+    def __init__(self, stream: pysam.AlignmentFile, counts: dict[str, int]) -> None:
+        self._stream = stream
+        self._counts = counts
+
+    def __enter__(self) -> _CountingStream:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self._stream.close()
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._stream, name)
+
+    def fetch(
+        self,
+        contig: str | None = None,
+        start: int | None = None,
+        stop: int | None = None,
+        region: str | None = None,
+        until_eof: bool = False,
+        multiple_iterators: bool = False,
+    ) -> Iterator[pysam.AlignedSegment]:
+        records = self._stream.fetch(
+            contig=contig,
+            start=start,
+            stop=stop,
+            region=region,
+            until_eof=until_eof,
+            multiple_iterators=multiple_iterators,
+        )
+        for read in records:
+            self._counts["indexed_records"] += 1
+            yield read
+
+
+def _instrumented_open(
+    path: Path | str,
+    *,
+    reference_fasta: Path | str | None,
+    counts: dict[str, int],
+    opener: Callable[..., pysam.AlignmentFile],
+) -> _CountingStream:
+    stream = opener(path, reference_fasta=reference_fasta)
+    counts["file_opens"] += 1
+    return _CountingStream(stream, counts)
+
+
+def oracle(root: Path) -> dict[str, object]:
     before = time.perf_counter()
+    counts = {"file_opens": 0, "whole_file_hashes": 0, "indexed_records": 0}
+    namespace: dict[str, object] = vars(scalar_module)
+    original_open = cast(Callable[..., pysam.AlignmentFile], namespace["open_alignment_file"])
+    original_digest = cast(Callable[[Path], str], namespace["compute_file_sha256"])
+
+    def counting_open(
+        path: Path | str, *, reference_fasta: Path | str | None = None
+    ) -> _CountingStream:
+        return _instrumented_open(
+            path, reference_fasta=reference_fasta, counts=counts, opener=original_open
+        )
+
+    def counting_digest(path: Path) -> str:
+        counts["whole_file_hashes"] += 1
+        return original_digest(path)
+
+    namespace["open_alignment_file"] = counting_open
+    namespace["compute_file_sha256"] = counting_digest
     _, tables = read_measurements(root / "measurements")
     samples = [f"sample-{index}" for index in (1, 2)]
     evidence = {(row["family_id"], row["sample_id"]): row for row in tables["evidence"].to_dicts()}
@@ -195,12 +302,14 @@ def oracle(root: Path) -> dict[str, Any]:
                 raise AssertionError((family["family_id"], sample, actual_runs, expected_runs))
             compared += 1
     elapsed = time.perf_counter() - before
+    namespace["open_alignment_file"] = original_open
+    namespace["compute_file_sha256"] = original_digest
     return {
         "full_cell_equality": True,
         "compared_cells": compared,
-        "serial_file_opens": compared,
-        "serial_whole_file_hashes": compared,
-        "serial_records_visited": compared,
+        "serial_file_opens": counts["file_opens"],
+        "serial_whole_file_hashes": counts["whole_file_hashes"],
+        "serial_records_visited": counts["indexed_records"],
         **_receipt(elapsed),
     }
 
@@ -211,6 +320,7 @@ def main() -> None:
     parser.add_argument("root", type=Path)
     parser.add_argument("--events", type=int)
     parser.add_argument("--dense", action="store_true")
+    parser.add_argument("--extra-work", action="store_true")
     args = parser.parse_args()
     if args.mode == "prepare":
         if args.events is None:
@@ -218,7 +328,11 @@ def main() -> None:
         prepare(args.root, args.events, dense=args.dense)
         result: dict[str, Any] = {"prepared": args.events, "dense": args.dense}
     else:
-        result = producer(args.root) if args.mode == "producer" else oracle(args.root)
+        result = (
+            producer(args.root, extra_work=args.extra_work)
+            if args.mode == "producer"
+            else oracle(args.root)
+        )
     print(json.dumps(result, sort_keys=True))
 
 

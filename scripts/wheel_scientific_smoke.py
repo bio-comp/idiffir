@@ -341,7 +341,8 @@ def _measurement_smoke(
         "informative_records": 12,
         "body_length": 100,
         "assessed_bases": 100,
-        "effective_bases": 80,
+        "effective_bases": 100,
+        "covered_bases": 80,
     }
     expected_aligned = {100: 1600, 600: 160}
     for row in tables["evidence"].sort("start0").to_dicts():
@@ -360,6 +361,155 @@ def _measurement_smoke(
     )
     if substituted.returncode != 1 or substituted.stdout:
         raise RuntimeError(f"Installed measurement substitution was accepted: {substituted}")
+
+
+def _two_contig_measurement_smoke(work_dir: Path, venv_bin: Path) -> None:
+    root = work_dir / "two-contig"
+    root.mkdir()
+    contigs = ("alpha", "beta")
+    fasta = root / "reference.fa"
+    fasta.write_text("".join(f">{name}\n{'A' * 300}\n" for name in contigs), encoding="utf-8")
+    reference = {
+        "assembly": "wheel-two-contig-v1",
+        "fasta": fasta.name,
+        "fasta_sha256": compute_file_sha256(fasta),
+        "contigs": [
+            {"id": name, "length": 300, "sha256": hashlib.sha256(b"A" * 300).hexdigest()}
+            for name in contigs
+        ],
+    }
+
+    def make_bam(name: str, rows: list[tuple[str, int, str]]) -> dict[str, object]:
+        path = root / f"{name}.bam"
+        header = {
+            "HD": {"VN": "1.6", "SO": "coordinate"},
+            "SQ": [{"SN": contig, "LN": 300} for contig in contigs],
+        }
+        order = {contig: index for index, contig in enumerate(contigs)}
+        with pysam.AlignmentFile(str(path), "wb", header=header) as stream:
+            for contig, start, cigar in sorted(rows, key=lambda row: (order[row[0]], row[1])):
+                read = pysam.AlignedSegment(stream.header)
+                read.query_name = f"{name}-{contig}-{start}"
+                read.reference_id = order[contig]
+                read.reference_start = start
+                read.cigarstring = cigar
+                read.mapping_quality = 60
+                read.set_tag("NH", 1)
+                stream.write(read)
+        pysam.index(str(path))
+        bai = Path(str(path) + ".bai")
+        return {
+            "sample_id": name,
+            "specimen_id": f"specimen-{name}",
+            "library_id": f"library-{name}",
+            "role": "held_out",
+            "bam": path.name,
+            "bam_sha256": compute_file_sha256(path),
+            "index": bai.name,
+            "index_sha256": compute_file_sha256(bai),
+            "aligner": "wheel-two-contig",
+            "alignment_provenance": "literal contig isolation fixture",
+        }
+
+    discovery_samples = []
+    for contig in contigs:
+        sample = make_bam(f"discovery-{contig}", [(contig, 92, "8M20N8M")])
+        sample["role"] = "discovery"
+        discovery_samples.append(sample)
+    discovery_plan = {
+        "schema_version": "1.0.0",
+        "reference": reference,
+        "samples": discovery_samples,
+        "policy": {
+            "strand": "unstranded",
+            "unique_mapping": "nh1",
+            "min_mapq": 20,
+            "min_anchor": 8,
+            "min_observations": 1,
+            "min_specimens": 1,
+        },
+    }
+    discovery_request = root / "discovery.json"
+    discovery_request.write_text(json.dumps(discovery_plan), encoding="utf-8")
+    catalog = root / "catalog"
+    env = dict(os.environ, IDIFFIR_CONSOLE_LOGGING="false")
+    discovered = subprocess.run(
+        [str(venv_bin / "idiffir-discover"), "build", str(discovery_request), str(catalog)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if discovered.returncode:
+        raise RuntimeError(f"Two-contig discovery failed: {discovered}")
+    sample = make_bam("measurement", [("alpha", 108, "5M"), ("beta", 92, "8M20N8M")])
+    plan = {
+        "schema_version": "1.0.0",
+        "expected_catalog_id": discovered.stdout.strip(),
+        "reference": reference,
+        "samples": [sample],
+        "policy": {
+            "strand": "unstranded",
+            "count_unit": "alignment_record",
+            "unique_mapping": "nh1",
+            "min_mapq": 20,
+            "min_skip_anchor": 8,
+            "min_boundary_anchor": 1,
+            "min_informative_records": 1,
+        },
+    }
+    request = root / "samples.json"
+    request.write_text(json.dumps(plan), encoding="utf-8")
+    output = root / "measurements"
+    built = subprocess.run(
+        [str(venv_bin / "idiffir-measure"), "build", str(catalog), str(request), str(output)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if built.returncode:
+        raise RuntimeError(f"Two-contig measurement failed: {built}")
+    verified = subprocess.run(
+        [
+            str(venv_bin / "idiffir-measure"),
+            "verify",
+            str(output),
+            "--expected-id",
+            built.stdout.strip(),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if (verified.returncode, verified.stdout, verified.stderr) != (0, built.stdout, ""):
+        raise RuntimeError(f"Two-contig verification failed: {verified}")
+    _, tables = read_measurements(output)
+    rows = {row["contig"]: row for row in tables["evidence"].to_dicts()}
+    alpha, beta = rows["alpha"], rows["beta"]
+    expected_alpha = (0, 0, 5, 0, 5, 20, "insufficient")
+    expected_beta = (1, 1, 0, 1, 0, 20, "sufficient")
+    if (
+        alpha["raw_skips"],
+        alpha["passing_skips"],
+        alpha["aligned_read_bases"],
+        alpha["informative_records"],
+        alpha["covered_bases"],
+        alpha["effective_bases"],
+        alpha["adequacy"],
+    ) != expected_alpha or (
+        beta["raw_skips"],
+        beta["passing_skips"],
+        beta["aligned_read_bases"],
+        beta["informative_records"],
+        beta["covered_bases"],
+        beta["effective_bases"],
+        beta["adequacy"],
+    ) != expected_beta:
+        raise RuntimeError(f"Two-contig evidence leaked or disagreed: {rows}")
+    if alpha["channel_mask_counts"] != "[[128,1]]" or beta["channel_mask_counts"] != "[[3,1]]":
+        raise RuntimeError("Two-contig channel masks leaked")
 
 
 def run_wheel_scientific_smoke(*, forbidden_source_root: Path | None = None) -> None:
@@ -383,6 +533,7 @@ def run_wheel_scientific_smoke(*, forbidden_source_root: Path | None = None) -> 
         gff, bam_f1, bam_f2 = _build_deterministic_fixture(work_dir)
         catalog, catalog_manifest = _discovery_smoke(work_dir, venv_bin, bam_f1, gff)
         _measurement_smoke(work_dir, venv_bin, catalog, catalog_manifest)
+        _two_contig_measurement_smoke(work_dir, venv_bin)
         out_dir = work_dir / "out"
 
         subprocess.run(

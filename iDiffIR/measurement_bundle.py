@@ -11,6 +11,7 @@ import polars as pl
 
 from iDiffIR.annotation import compute_file_sha256
 from iDiffIR.discovery_catalog import TableReceipt, read_catalog
+from iDiffIR.discovery_contract import canonical_hash
 from iDiffIR.measurement_contract import (
     MEASUREMENT_KEYS,
     MEASUREMENT_SCHEMAS,
@@ -52,6 +53,7 @@ _MEASURED = (
     "aligned_read_bases",
     "assessed_bases",
     "effective_bases",
+    "covered_bases",
     "mean_depth",
 )
 _EXCLUSIONS = (
@@ -110,6 +112,12 @@ def _masks(value: object) -> list[tuple[int, int]]:
             and not item[0] & OVERLAP_DELETE
             or item[0] & (LEFT | RIGHT | SPAN)
             and not item[0] & BODY
+            or item[0] & (RAW | PASSING)
+            and item[0] & (BODY | LEFT | RIGHT | SPAN | DELETION)
+            or item[0] & COMPLETE_DELETE
+            and item[0] & (RAW | PASSING | BODY | LEFT | RIGHT | SPAN)
+            or item[0] & SPAN
+            and item[0] & DELETION
         ):
             raise ValueError("Impossible channel bitmask")
         result.append((item[0], item[1]))
@@ -162,31 +170,56 @@ def _verify_samples(manifest: MeasurementManifest, tables: Tables) -> None:
             raise ValueError("Invalid native BAM contig names")
 
 
-def _verify_audit(manifest: MeasurementManifest, tables: Tables) -> None:
+def _audit_map(value: object, label: str) -> dict[str, int]:
+    if not isinstance(value, str):
+        raise ValueError("Invalid per-contig audit")
+    pairs = json.loads(value)
+    if not isinstance(pairs, list):
+        raise ValueError("Invalid per-contig audit")
+    result: dict[str, int] = {}
+    for pair in pairs:
+        if not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str):
+            raise ValueError("Invalid per-contig audit entry")
+        contig, count = pair
+        if contig in result:
+            raise ValueError(f"Duplicate per-contig key in {label}")
+        if type(count) is not int or count < 0:
+            raise ValueError("Invalid per-contig counts")
+        result[contig] = count
+    if pairs != sorted(pairs):
+        raise ValueError("Noncanonical per-contig audit")
+    return result
+
+
+def _verify_audit(
+    manifest: MeasurementManifest, tables: Tables
+) -> dict[str, dict[str, dict[str, int]]]:
     expected = {sample.sample_id for sample in manifest.inputs.samples}
     rows = {row["sample_id"]: row for row in tables["audit"].iter_rows(named=True)}
     if rows.keys() != expected:
         raise ValueError("Incomplete audit population")
+    sample_rows = {row["sample_id"]: row for row in tables["samples"].iter_rows(named=True)}
+    result: dict[str, dict[str, dict[str, int]]] = {}
     for row in rows.values():
+        count_fields = (
+            "total_records",
+            "eligible",
+            *_EXCLUSIONS,
+            "sequential_records",
+            "indexed_records",
+            "whole_file_hashes",
+            "file_opens",
+        )
+        if any(type(row[name]) is not int or row[name] < 0 for name in count_fields):
+            raise ValueError("Negative or noninteger audit count")
         if row["total_records"] != row["eligible"] + sum(row[name] for name in _EXCLUSIONS):
             raise ValueError("Eligibility budget does not reconcile")
-        if (
-            row["sequential_records"] != row["total_records"]
-            or row["indexed_records"] > row["total_records"]
+        if row["sequential_records"] != row["total_records"] or row["indexed_records"] != (
+            row["total_records"] - row["unmapped"]
         ):
             raise ValueError("Sequential/indexed record receipt mismatch")
-        if row["whole_file_hashes"] != 4 or row["file_opens"] != 1:
-            raise ValueError("Unexpected input operation receipt")
-        records = json.loads(row["contig_record_counts"])
-        eligible = json.loads(row["contig_eligible_counts"])
-        if not isinstance(records, list) or not isinstance(eligible, list):
-            raise ValueError("Invalid per-contig audit")
-        record_map = dict(records)
-        eligible_map = dict(eligible)
-        if records != sorted(records) or eligible != sorted(eligible):
-            raise ValueError("Noncanonical per-contig audit")
-        if any(type(n) is not int or n < 0 for n in (*record_map.values(), *eligible_map.values())):
-            raise ValueError("Invalid per-contig counts")
+        record_map = _audit_map(row["contig_record_counts"], "mapped records")
+        eligible_map = _audit_map(row["contig_eligible_counts"], "eligible records")
         if (
             sum(record_map.values()) != row["indexed_records"]
             or sum(eligible_map.values()) != row["eligible"]
@@ -197,6 +230,12 @@ def _verify_audit(manifest: MeasurementManifest, tables: Tables) -> None:
             for contig in eligible_map
         ):
             raise ValueError("Eligible contig count exceeds mapped records")
+        sample_id = cast(str, row["sample_id"])
+        metadata = _json_map(sample_rows[sample_id]["contig_evidence_json"])
+        if set(record_map) - metadata.keys() or set(eligible_map) - metadata.keys():
+            raise ValueError("Audit contig absent from sample metadata")
+        result[sample_id] = {"records": record_map, "eligible": eligible_map}
+    return result
 
 
 def _expected_families(manifest: MeasurementManifest, catalog_tables: Tables) -> dict[str, Row]:
@@ -214,7 +253,7 @@ def _expected_families(manifest: MeasurementManifest, catalog_tables: Tables) ->
     return families
 
 
-def _verify_mask_arithmetic(row: Row) -> None:
+def _verify_mask_arithmetic(row: Row) -> list[tuple[int, int]]:
     masks = _masks(row["channel_mask_counts"])
     channel_map = {
         "raw_skips": RAW,
@@ -241,9 +280,10 @@ def _verify_mask_arithmetic(row: Row) -> None:
         raise ValueError("Joint channel count mismatch")
     if row["failed_anchor_skips"] != cast(int, row["raw_skips"]) - cast(int, row["passing_skips"]):
         raise ValueError("Skip-anchor reconciliation failed")
+    return masks
 
 
-def _verify_coverage(row: Row, family: Row, runs: list[Row]) -> None:
+def _verify_coverage(row: Row, family: Row, runs: list[Row], body_records: int) -> None:
     position = cast(int, family["start0"])
     aligned = effective = 0
     previous_depth: int | None = None
@@ -253,6 +293,8 @@ def _verify_coverage(row: Row, family: Row, runs: list[Row]) -> None:
         depth = cast(int, run["depth"])
         if start != position or end <= start or depth < 0:
             raise ValueError("Coverage gap, overlap, or invalid run")
+        if depth > body_records or depth < cast(int, row["complete_spans"]):
+            raise ValueError("Coverage depth exceeds BODY record support")
         if previous_depth == depth:
             raise ValueError("Noncanonical adjacent coverage runs")
         width = end - start
@@ -262,12 +304,13 @@ def _verify_coverage(row: Row, family: Row, runs: list[Row]) -> None:
         previous_depth = depth
     if position != family["end0"]:
         raise ValueError("Coverage does not tile complete body")
-    if (row["aligned_read_bases"], row["effective_bases"], row["assessed_bases"]) != (
-        aligned,
-        effective,
-        row["body_length"],
-    ):
-        raise ValueError("Coverage integral or assessed length mismatch")
+    if (
+        row["aligned_read_bases"],
+        row["covered_bases"],
+        row["assessed_bases"],
+        row["effective_bases"],
+    ) != (aligned, effective, row["body_length"], row["body_length"]):
+        raise ValueError("Coverage integral or assessed/effective length mismatch")
     if row["mean_depth"] != aligned / cast(int, row["body_length"]):
         raise ValueError("Mean-depth mismatch")
 
@@ -286,20 +329,27 @@ def _verify_support(manifest: MeasurementManifest, row: Row) -> None:
         )
     )
     expected = (
-        ("observed_zero", "observed_zero")
+        ("observed_zero", "observed_zero", "insufficient")
         if zero
-        else ("insufficient", "below_min_informative_records")
+        else ("insufficient", "below_min_informative_records", "insufficient")
         if cast(int, row["informative_records"]) < manifest.inputs.policy.min_informative_records
-        else ("sufficient", "adequate")
+        else ("sufficient", "adequate", "sufficient")
     )
-    if (row["support"], row["reason"]) != expected:
-        raise ValueError("Technical support state mismatch")
+    if (row["support"], row["reason"], row["adequacy"]) != expected:
+        raise ValueError("Technical support or adequacy state mismatch")
 
 
 def _verify_evidence(
-    manifest: MeasurementManifest, tables: Tables, families: dict[str, Row]
+    manifest: MeasurementManifest,
+    tables: Tables,
+    families: dict[str, Row],
+    audit: dict[str, dict[str, dict[str, int]]],
 ) -> None:
     sample_ids = {sample.sample_id for sample in manifest.inputs.samples}
+    sample_contigs = {
+        cast(str, row["sample_id"]): set(_json_map(row["contig_evidence_json"]))
+        for row in tables["samples"].iter_rows(named=True)
+    }
     expected = {(family_id, sample_id) for family_id in families for sample_id in sample_ids}
     rows = {
         (row["family_id"], row["sample_id"]): row
@@ -320,9 +370,13 @@ def _verify_evidence(
             raise ValueError("Family coordinates disagree with frozen catalog")
         if row["body_length"] != cast(int, family["end0"]) - cast(int, family["start0"]):
             raise ValueError("Incorrect geometric body length")
+        contig_present = family["contig"] in sample_contigs[key[1]]
+        if (row["availability"] == "present") != contig_present:
+            raise ValueError("Evidence availability contradicts sample contig metadata")
         if row["availability"] == "missing_contig":
             if (
                 row["support"] != "missing"
+                or row["adequacy"] is not None
                 or row["reason"] != "missing_contig"
                 or any(row[name] is not None for name in _MEASURED)
             ):
@@ -330,9 +384,31 @@ def _verify_evidence(
             continue
         if row["availability"] != "present" or any(row[name] is None for name in _MEASURED):
             raise ValueError("Invalid present-cell availability or nulls")
-        _verify_mask_arithmetic(row)
-        _verify_coverage(row, family, coverage_groups[key])
-        _verify_support(manifest, row)
+        _verify_present_cell(manifest, row, family, audit[key[1]], coverage_groups[key])
+
+
+def _verify_present_cell(
+    manifest: MeasurementManifest,
+    row: Row,
+    family: Row,
+    audit: dict[str, dict[str, int]],
+    runs: list[Row],
+) -> None:
+    masks = _verify_mask_arithmetic(row)
+    contig = cast(str, family["contig"])
+    if sum(count for _, count in masks) > audit["eligible"].get(contig, 0):
+        raise ValueError("Channel-mask multiplicity exceeds eligible contig records")
+    body_records = _channel_count(masks, BODY)
+    aligned = cast(int, row["aligned_read_bases"])
+    covered = cast(int, row["covered_bases"])
+    if (
+        (body_records == 0) != (aligned == 0)
+        or aligned < covered
+        or aligned > body_records * cast(int, row["body_length"])
+    ):
+        raise ValueError("BODY records and read-base totals do not reconcile")
+    _verify_coverage(row, family, runs, body_records)
+    _verify_support(manifest, row)
 
 
 def _verify_assessments(
@@ -342,30 +418,41 @@ def _verify_assessments(
     strands: dict[str, set[str]] = defaultdict(set)
     for event in catalog_tables["events"].iter_rows(named=True):
         strands[cast(str, event["family_id"])].add(cast(str, event["strand"]))
+    sample_ids = sorted({cast(str, sample_id) for _, sample_id in states})
     expected = {
         (event["event_id"], sample_id)
         for event in catalog_tables["events"].iter_rows(named=True)
-        for family_id, sample_id in states
-        if event["family_id"] == family_id
+        for sample_id in sample_ids
     }
     rows = {(row["event_id"], row["sample_id"]): row for row in assessments}
     if rows.keys() != expected:
         raise ValueError("Incomplete or surplus event assessment cells")
+    event_by_id = {
+        event["event_id"]: event for event in catalog_tables["events"].iter_rows(named=True)
+    }
     for row in rows.values():
+        event = event_by_id[row["event_id"]]
+        if row["family_id"] != event["family_id"]:
+            raise ValueError("Assessment event/family/sample triple mismatch")
         state = states[(row["family_id"], row["sample_id"])]
         family_strands = strands[cast(str, row["family_id"])]
         wanted = {
             "availability": state["availability"],
             "support": state["support"],
+            "adequacy": state["adequacy"],
             "reason": state["reason"],
             "attribution_status": "pooled_unstranded_null_strand_channels",
             "strand_specific_channels": None,
             "transcript_donor": None,
             "transcript_acceptor": None,
             "annotation_context": "exon_overlap_antisense_and_alternative_ends_unassessed",
-            "opposite_strand_ambiguity": len(family_strands - {"."}) > 1
-            or ("." in family_strands and len(family_strands) > 1),
-            "shared_endpoints": len(family_strands) > 1,
+            "opposite_strand_ambiguity": {"+", "-"} <= family_strands,
+            "shared_endpoints": any(
+                other["event_id"] != row["event_id"]
+                and other["contig"] == event["contig"]
+                and (other["start0"] == event["start0"] or other["end0"] == event["end0"])
+                for other in catalog_tables["events"].iter_rows(named=True)
+            ),
         }
         if any(row[key] != value for key, value in wanted.items()):
             raise ValueError("Assessment state or unassessed-attribution mismatch")
@@ -388,6 +475,16 @@ def read_measurements(
     manifest = MeasurementManifest.model_validate_json(manifest_path.read_bytes())
     if measurement_identity(manifest) != manifest.measurement_id:
         raise ValueError("Measurement identity mismatch")
+    sources = manifest.executable.sources
+    paths = [source.path for source in sources]
+    if (
+        not sources
+        or paths != sorted(paths)
+        or len(set(paths)) != len(paths)
+        or manifest.executable.source_sha256
+        != canonical_hash([(source.path, source.sha256) for source in sources])
+    ):
+        raise ValueError("Invalid executable source inventory")
     catalog_dir = directory / "catalog"
     if set(manifest.catalog_files) != {
         "manifest.json",
@@ -407,9 +504,9 @@ def read_measurements(
     manifest.inputs.validate_against_catalog(catalog_manifest.inputs)
     tables = {name: _load(directory, name, manifest.tables[name]) for name in MEASUREMENT_TABLES}
     _verify_samples(manifest, tables)
-    _verify_audit(manifest, tables)
+    audit = _verify_audit(manifest, tables)
     families = _expected_families(manifest, catalog_tables)
-    _verify_evidence(manifest, tables, families)
+    _verify_evidence(manifest, tables, families, audit)
     _verify_assessments(
         catalog_tables,
         tables["evidence"].to_dicts(),

@@ -13,9 +13,9 @@ from typing import Protocol
 import polars as pl
 import pysam
 
+from iDiffIR.BamfileIO import REFERENCE_MATCH_OPS, CigarOp
 from iDiffIR.discovery_contract import Contig, Library, Policy
-from iDiffIR.discovery_scan import _header, eligibility, skips
-from iDiffIR.measurement import _extract_cigar_aligned_segments
+from iDiffIR.discovery_scan import _header, eligibility
 from iDiffIR.measurement_contract import MeasurementPlan, Row
 
 RAW = 1
@@ -26,6 +26,19 @@ SPAN = 16
 OVERLAP_DELETE = 32
 COMPLETE_DELETE = 64
 BODY = 128
+_SUPPORTED_OPS = frozenset(
+    {
+        CigarOp.MATCH,
+        CigarOp.INSERT,
+        CigarOp.DELETE,
+        CigarOp.GAP,
+        CigarOp.SOFT_CLIP,
+        CigarOp.HARD_CLIP,
+        CigarOp.PAD,
+        CigarOp.EQUAL,
+        CigarOp.DIFF,
+    }
+)
 INFORMATIVE = RAW | LEFT | RIGHT | SPAN
 CROSSING_OR_SPAN = LEFT | RIGHT | SPAN
 DELETION = OVERLAP_DELETE | COMPLETE_DELETE
@@ -43,6 +56,74 @@ class Family:
     contig: str
     start0: int
     end0: int
+
+
+@dataclass(frozen=True)
+class RecordGeometry:
+    blocks: tuple[tuple[int, int], ...]
+    deletions: tuple[tuple[int, int], ...]
+    skips: tuple[tuple[int, int, int], ...]
+
+
+def _anchor(cigar: Sequence[tuple[int, int]], index: int, direction: int) -> int:
+    total = 0
+    while 0 <= index < len(cigar) and cigar[index][0] in REFERENCE_MATCH_OPS:
+        total += cigar[index][1]
+        index += direction
+    return total
+
+
+def _validate_cigar(cigar: list[tuple[int, int]]) -> list[CigarOp]:
+    operations: list[CigarOp] = []
+    for code, length in cigar:
+        operation = CigarOp.from_code(code)
+        if operation is None or length <= 0:
+            raise ValueError(f"Invalid CIGAR operation {code}, length {length}")
+        operations.append(operation)
+    internal = operations[1:-1]
+    if any(op is CigarOp.SOFT_CLIP for op in internal) or any(
+        op is CigarOp.HARD_CLIP for op in internal
+    ):
+        raise ValueError("Illegal internal clipping in CIGAR")
+    if any(op not in _SUPPORTED_OPS for op in operations):
+        raise ValueError("Unsupported CIGAR operation")
+    return operations
+
+
+def _record_geometry(read: pysam.AlignedSegment, contig_length: int) -> RecordGeometry:
+    cigar = read.cigartuples
+    if not cigar or read.reference_start < 0 or read.reference_end is None:
+        raise ValueError("Invalid aligned CIGAR/reference bounds")
+    if read.reference_end > contig_length:
+        raise ValueError("Aligned CIGAR exceeds reference bounds")
+    operations = _validate_cigar(cigar)
+    blocks: list[tuple[int, int]] = []
+    deletions: list[tuple[int, int]] = []
+    exact_skips: list[tuple[int, int, int]] = []
+    position = read.reference_start
+    block_start: int | None = None
+
+    def close_block(end: int | None) -> None:
+        nonlocal block_start
+        if block_start is not None and end is not None:
+            blocks.append((block_start, end))
+        block_start = None
+
+    for index, ((_, length), operation) in enumerate(zip(cigar, operations, strict=True)):
+        if operation in REFERENCE_MATCH_OPS:
+            block_start = position if block_start is None else block_start
+        elif operation is not CigarOp.INSERT:
+            close_block(position)
+            if operation is CigarOp.DELETE:
+                deletions.append((position, position + length))
+            elif operation is CigarOp.GAP:
+                bilateral = min(_anchor(cigar, index - 1, -1), _anchor(cigar, index + 1, 1))
+                exact_skips.append((position, position + length, bilateral))
+        position += length if operation.consumes_reference else 0
+    close_block(position)
+    if position != read.reference_end:
+        raise ValueError("CIGAR reference extent disagrees with alignment")
+    return RecordGeometry(tuple(blocks), tuple(deletions), tuple(exact_skips))
 
 
 @dataclass
@@ -85,10 +166,25 @@ class FamilyAccumulator:
             "aligned_read_bases": aligned,
             "body_length": length,
             "assessed_bases": length,
-            "effective_bases": effective,
+            "effective_bases": length,
+            "covered_bases": effective,
             "mean_depth": aligned / length,
         }
         return row, runs
+
+
+@dataclass
+class OperationReceipt:
+    """Measured BAM/index digest calls and successful BAM stream opens."""
+
+    whole_file_hashes: int = 0
+    file_opens: int = 0
+
+    def digest(self) -> None:
+        self.whole_file_hashes += 1
+
+    def opened(self) -> None:
+        self.file_opens += 1
 
 
 @dataclass
@@ -165,21 +261,20 @@ def _add_body(acc: FamilyAccumulator, start: int, end: int) -> None:
 
 
 def _accumulate_record(
-    read: pysam.AlignedSegment,
+    geometry: RecordGeometry,
     acc: FamilyAccumulator,
     contig_length: int,
     min_skip_anchor: int,
     min_boundary_anchor: int,
 ) -> None:
     family = acc.family
-    blocks, deletions, n_skips = _extract_cigar_aligned_segments(read)
     mask = 0
-    for start, end, bilateral_anchor in skips(read.reference_start, read.cigartuples or []):
+    for start, end, bilateral_anchor in geometry.skips:
         if (start, end) == (family.start0, family.end0):
             mask |= RAW
             if bilateral_anchor >= min_skip_anchor:
                 mask |= PASSING
-    for block_start, block_end in blocks:
+    for block_start, block_end in geometry.blocks:
         before = _add_body_size(acc, block_start, block_end)
         if before:
             mask |= BODY
@@ -197,9 +292,9 @@ def _accumulate_record(
             mask |= RIGHT
         if block_start <= family.start0 and block_end >= family.end0:
             mask |= SPAN
-    if any(max(start, family.start0) < min(end, family.end0) for start, end in deletions):
+    if any(max(start, family.start0) < min(end, family.end0) for start, end in geometry.deletions):
         mask |= OVERLAP_DELETE
-    if any(start <= family.start0 and end >= family.end0 for start, end in deletions):
+    if any(start <= family.start0 and end >= family.end0 for start, end in geometry.deletions):
         mask |= COMPLETE_DELETE
     if mask:
         acc.masks[mask] += 1
@@ -248,9 +343,12 @@ def _sweep_contig(
     evidence: list[Row],
     coverage: list[Row],
 ) -> int:
+    if any(family.contig != contig.id for family in families):
+        raise ValueError("Family/record contig disagreement")
     read_end = read.reference_end
-    if read_end is None or read.reference_start < 0 or read_end > contig.length:
+    if read_end is None:
         raise ValueError("Invalid aligned CIGAR/reference bounds")
+    geometry = _record_geometry(read, contig.length)
     lower = read.reference_start - plan.policy.min_boundary_anchor
     upper = read_end + plan.policy.min_boundary_anchor
     for family_id in list(active):
@@ -263,7 +361,7 @@ def _sweep_contig(
     for acc in active.values():
         if acc.family.start0 <= upper and acc.family.end0 >= lower:
             _accumulate_record(
-                read,
+                geometry,
                 acc,
                 contig.length,
                 plan.policy.min_skip_anchor,
@@ -296,12 +394,22 @@ def _validate_index(stream: pysam.AlignmentFile, fingerprints: Mapping[str, _Fin
     return indexed_records
 
 
+def _open_bam(bam: Path, index: Path, operations: OperationReceipt) -> pysam.AlignmentFile:
+    stream = pysam.AlignmentFile(str(bam), "rb", index_filename=str(index), require_index=True)
+    if not stream.is_bam or not stream.check_index():
+        stream.close()
+        raise ValueError("Expected indexed BAM with BAI or CSI")
+    operations.opened()
+    return stream
+
+
 def sweep_sample(
     plan: MeasurementPlan,
     sample: Library,
     root: Path,
     families: Sequence[Family],
     md5s: dict[str, str],
+    operations: OperationReceipt,
 ) -> SampleSweep:
     bam = root / sample.bam
     index = root / sample.index
@@ -316,14 +424,11 @@ def sweep_sample(
     contig_records: Counter[str] = Counter()
     contig_eligible: Counter[str] = Counter()
     indexed_records = 0
-    with pysam.AlignmentFile(
-        str(bam), "rb", index_filename=str(index), require_index=True
-    ) as stream:
-        if not stream.is_bam or not stream.check_index():
-            raise ValueError("Expected indexed BAM with BAI or CSI")
+    with _open_bam(bam, index, operations) as stream:
         mapping = _header(stream, plan.reference, md5s)
         fingerprints = {name: hashlib.sha256() for name in mapping}
         active: dict[str, FamilyAccumulator] = {}
+        active_contig: str | None = None
         next_family: Counter[str] = Counter()
         previous = (-1, -1)
         unplaced = False
@@ -344,6 +449,10 @@ def sweep_sample(
                 raise ValueError("Mapped eligible record lacks contig identity")
             contig, _ = mapping[read.reference_name]
             contig_eligible[contig.id] += 1
+            if active_contig != contig.id:
+                for family_id in list(active):
+                    _finish_family(active.pop(family_id), sample.sample_id, evidence, coverage)
+                active_contig = contig.id
             next_family[contig.id] = _sweep_contig(
                 stream,
                 read,
@@ -405,8 +514,8 @@ def sweep_sample(
         ),
         "sequential_records": sequential,
         "indexed_records": indexed_records,
-        "whole_file_hashes": 4,
-        "file_opens": 1,
+        "whole_file_hashes": operations.whole_file_hashes,
+        "file_opens": operations.file_opens,
     }
     return SampleSweep(evidence, coverage, sample_row, audit_row)
 

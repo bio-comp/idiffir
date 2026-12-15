@@ -16,13 +16,20 @@ HELPER = Path(__file__).parent / "helpers" / "measurement_scaling.py"
 
 
 def _call(
-    mode: str, root: Path, events: int | None = None, *, dense: bool = False
+    mode: str,
+    root: Path,
+    events: int | None = None,
+    *,
+    dense: bool = False,
+    extra_work: bool = False,
 ) -> dict[str, Any]:
     command = [sys.executable, str(HELPER), mode, str(root)]
     if events is not None:
         command.extend(["--events", str(events)])
     if dense:
         command.append("--dense")
+    if extra_work:
+        command.append("--extra-work")
     env = dict(os.environ, PYTHONHASHSEED="6401")
     completed = subprocess.run(command, capture_output=True, text=True, env=env, check=False)
     if completed.returncode:
@@ -57,3 +64,16 @@ def test_scaling_envelope_and_serial_equality(tmp_path: Path, events: int, dense
         "limits": "Observed synthetic envelope only; no extrapolation to production data.",
     }
     print("MEASUREMENT_SCALING " + json.dumps(report, sort_keys=True))
+
+
+def test_injected_real_digest_and_open_calls_are_visible(tmp_path: Path) -> None:
+    baseline_root = tmp_path / "baseline"
+    injected_root = tmp_path / "injected"
+    _call("prepare", baseline_root, 10)
+    _call("prepare", injected_root, 10)
+    baseline = _call("producer", baseline_root)
+    injected = _call("producer", injected_root, extra_work=True)
+    assert (baseline["whole_file_hashes"], baseline["file_opens"]) == (8, 2)
+    assert (injected["whole_file_hashes"], injected["file_opens"]) == (10, 4)
+    assert injected["measurement_id"] == baseline["measurement_id"]
+    print("MEASUREMENT_INSTRUMENTATION " + json.dumps({"baseline": baseline, "injected": injected}))
