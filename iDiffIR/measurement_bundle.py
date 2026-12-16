@@ -409,6 +409,32 @@ def _verify_evidence(
         _verify_present_cell(manifest, row, family, audit[key[1]], coverage_groups[key])
 
 
+def _verify_crossing_claims(
+    masks: list[tuple[int, int]],
+    *,
+    start: int,
+    end: int,
+    anchor: int,
+    length: int,
+    contig_length: int,
+) -> None:
+    has_left = any(mask & LEFT for mask, _ in masks)
+    has_right = any(mask & RIGHT for mask, _ in masks)
+    if has_left and (start - anchor < 0 or start + anchor > contig_length):
+        raise ValueError("LEFT crossing exceeds reference flank")
+    if has_right and (end - anchor < 0 or end + anchor > contig_length):
+        raise ValueError("RIGHT crossing exceeds reference flank")
+    if anchor >= length:
+        if any(mask & LEFT and not mask & SPAN for mask, _ in masks):
+            raise ValueError("Whole-body left crossing lacks span bit")
+        if any(mask & RIGHT and not mask & SPAN for mask, _ in masks):
+            raise ValueError("Whole-body right crossing lacks span bit")
+    if 2 * anchor > length and any(
+        mask & LEFT and mask & RIGHT and not mask & SPAN for mask, _ in masks
+    ):
+        raise ValueError("Overlapping crossing anchors lack span bit")
+
+
 def _verify_crossing_bounds(
     manifest: MeasurementManifest,
     row: Row,
@@ -418,7 +444,10 @@ def _verify_crossing_bounds(
 ) -> None:
     policy = manifest.inputs.policy
     length = cast(int, row["body_length"])
-    anchor = min(policy.min_boundary_anchor, length)
+    anchor = policy.min_boundary_anchor
+    body_anchor = min(anchor, length)
+    start = cast(int, family["start0"])
+    end = cast(int, family["end0"])
     contig_id = cast(str, family["contig"])
     contig_length = next(
         (contig.length for contig in manifest.inputs.reference.contigs if contig.id == contig_id),
@@ -426,35 +455,41 @@ def _verify_crossing_bounds(
     )
     if contig_length is None:
         raise ValueError("Family contig absent from reference")
-    if any(mask & LEFT and not mask & SPAN for mask, _ in masks) and (
-        policy.min_boundary_anchor >= length
-    ):
-        raise ValueError("Whole-body left crossing lacks span bit")
-    if any(mask & RIGHT and not mask & SPAN for mask, _ in masks) and (
-        policy.min_boundary_anchor >= length
-    ):
-        raise ValueError("Whole-body right crossing lacks span bit")
-    left_floor = sum(count for mask, count in masks if mask & (LEFT | SPAN))
-    right_floor = sum(count for mask, count in masks if mask & (RIGHT | SPAN))
-    for run in runs:
-        start = cast(int, run["start0"])
-        end = cast(int, run["end0"])
-        depth = cast(int, run["depth"])
-        if (
-            start < cast(int, family["start0"]) + anchor
-            and min(end, cast(int, family["start0"]) + anchor) > start
-        ):
-            if depth < left_floor:
-                raise ValueError("Left crossing lacks body depth")
-        if (
-            end > cast(int, family["end0"]) - anchor
-            and max(start, cast(int, family["end0"]) - anchor) < end
-        ):
-            if depth < right_floor:
-                raise ValueError("Right crossing lacks body depth")
+    _verify_crossing_claims(
+        masks,
+        start=start,
+        end=end,
+        anchor=anchor,
+        length=length,
+        contig_length=contig_length,
+    )
+    breakpoints = sorted(
+        {
+            start,
+            end,
+            min(max(start + body_anchor, start), end),
+            min(max(end - body_anchor, start), end),
+        }
+    )
+    for segment_start, segment_end in zip(breakpoints, breakpoints[1:], strict=False):
+        if segment_start >= segment_end:
+            continue
+        left_applies = segment_start < start + body_anchor
+        right_applies = segment_end > end - body_anchor
+        floor = sum(
+            count
+            for mask, count in masks
+            if mask & SPAN or (left_applies and mask & LEFT) or (right_applies and mask & RIGHT)
+        )
+        for run in runs:
+            run_start = cast(int, run["start0"])
+            run_end = cast(int, run["end0"])
+            if min(segment_end, run_end) <= max(segment_start, run_start):
+                continue
+            if cast(int, run["depth"]) < floor:
+                raise ValueError("Crossing anchor lacks required body depth")
     if row["passing_skips"] and (
-        cast(int, family["start0"]) < policy.min_skip_anchor
-        or cast(int, family["end0"]) + policy.min_skip_anchor > contig_length
+        start < policy.min_skip_anchor or end + policy.min_skip_anchor > contig_length
     ):
         raise ValueError("Passing skip lacks reference flank for declared anchors")
 
@@ -472,13 +507,14 @@ def _verify_present_cell(
         raise ValueError("Channel-mask multiplicity exceeds eligible contig records")
     body_records = _channel_count(masks, BODY)
     spans = _channel_count(masks, SPAN)
+    deleted_bodies = sum(count for mask, count in masks if mask & BODY and mask & OVERLAP_DELETE)
     length = cast(int, row["body_length"])
     aligned = cast(int, row["aligned_read_bases"])
     covered = cast(int, row["covered_bases"])
     if (
         (body_records == 0) != (aligned == 0)
         or aligned < covered
-        or aligned > body_records * length
+        or aligned > body_records * length - deleted_bodies
         or aligned < spans * length + (body_records - spans)
     ):
         raise ValueError("BODY records and read-base totals do not reconcile")

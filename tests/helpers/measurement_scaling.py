@@ -6,7 +6,7 @@ import argparse
 import json
 import resource
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import TracebackType
 from typing import Any, cast
@@ -22,7 +22,7 @@ from iDiffIR.measurement import (
 from iDiffIR.measurement_bundle import read_measurements
 from iDiffIR.measurement_contract import MeasurementPlan
 from iDiffIR.measurement_producer import _measured_digest, build_measurements
-from iDiffIR.measurement_scan import OperationReceipt, _open_bam
+from iDiffIR.measurement_scan import OperationReceipt, _Fingerprint, _open_bam
 from tests.helpers.measurement_fixtures import digest
 
 
@@ -119,13 +119,20 @@ def _receipt(elapsed: float) -> dict[str, Any]:
 
 
 def producer(
-    root: Path, *, extra_work: bool = False, receipted_work: bool = False
+    root: Path,
+    *,
+    extra_work: bool = False,
+    receipted_work: bool = False,
+    double_pass: bool = False,
 ) -> dict[str, object]:
     import iDiffIR.measurement_producer as producer_module
+    import iDiffIR.measurement_scan as scan_module
 
     observed = {"sha": 0, "opens": 0}
+    yields = {"sequential_records": 0, "indexed_records": 0}
     real_digest = cast(Callable[[Path], str], producer_module.__dict__["compute_file_sha256"])
     real_alignment = pysam.AlignmentFile
+    real_validate = scan_module._validate_index
 
     def counted_digest(path: Path) -> str:
         if str(path).endswith((".bam", ".bai", ".csi", ".index")):
@@ -143,7 +150,16 @@ def producer(
             filepath, mode, index_filename=index_filename, require_index=require_index
         )
         observed["opens"] += 1
-        return stream
+        return cast(pysam.AlignmentFile, _CountingStream(stream, yields))
+
+    def doubled_index(stream: pysam.AlignmentFile, fingerprints: Mapping[str, _Fingerprint]) -> int:
+        result = real_validate(stream, fingerprints)
+        stream.reset()
+        for _ in stream.fetch(until_eof=True):
+            pass
+        if real_validate(stream, fingerprints) != result:
+            raise AssertionError("Repeated indexed validation disagreed")
+        return result
 
     original_snapshot = producer_module._snapshot
 
@@ -179,11 +195,14 @@ def producer(
     try:
         if extra_work or receipted_work:
             producer_module._snapshot = injected_snapshot
+        if double_pass:
+            scan_module._validate_index = doubled_index
         manifest = build_measurements(
             root / "samples.json", root / "catalog", root / "measurements"
         )
     finally:
         producer_module._snapshot = original_snapshot
+        scan_module._validate_index = real_validate
         producer_module.__dict__["compute_file_sha256"] = real_digest
         pysam.__dict__["AlignmentFile"] = real_alignment
     elapsed = time.perf_counter() - before
@@ -195,6 +214,8 @@ def producer(
         "file_opens": sum(row["file_opens"] for row in audit),
         "observed_whole_file_hashes": observed["sha"],
         "observed_file_opens": observed["opens"],
+        "observed_sequential_records": yields["sequential_records"],
+        "observed_indexed_records": yields["indexed_records"],
         "sequential_records": sum(row["sequential_records"] for row in audit),
         "indexed_records": sum(row["indexed_records"] for row in audit),
         **_receipt(elapsed),
@@ -247,8 +268,9 @@ class _CountingStream:
             until_eof=until_eof,
             multiple_iterators=multiple_iterators,
         )
+        key = "sequential_records" if until_eof else "indexed_records"
         for read in records:
-            self._counts["indexed_records"] += 1
+            self._counts[key] += 1
             yield read
 
 
@@ -266,7 +288,12 @@ def _instrumented_open(
 
 def oracle(root: Path) -> dict[str, object]:
     before = time.perf_counter()
-    counts = {"file_opens": 0, "whole_file_hashes": 0, "indexed_records": 0}
+    counts = {
+        "file_opens": 0,
+        "whole_file_hashes": 0,
+        "sequential_records": 0,
+        "indexed_records": 0,
+    }
     namespace: dict[str, object] = vars(scalar_module)
     original_open = cast(Callable[..., pysam.AlignmentFile], namespace["open_alignment_file"])
     original_digest = cast(Callable[[Path], str], namespace["compute_file_sha256"])
@@ -284,62 +311,66 @@ def oracle(root: Path) -> dict[str, object]:
 
     namespace["open_alignment_file"] = counting_open
     namespace["compute_file_sha256"] = counting_digest
-    _, tables = read_measurements(root / "measurements")
-    samples = [f"sample-{index}" for index in (1, 2)]
-    evidence = {(row["family_id"], row["sample_id"]): row for row in tables["evidence"].to_dicts()}
-    coverage = tables["coverage"].to_dicts()
-    compared = 0
-    for family in tables["evidence"].unique(subset=["family_id"]).sort("start0").to_dicts():
-        start, end = family["start0"], family["end0"]
-        for sample in samples:
-            scalar = measure_sample_intron_evidence(
-                root / f"{sample}.bam",
-                sample_id=sample,
-                chrom="toy",
-                intron_start=start + 1,
-                intron_end=end,
-                strand=".",
-                policy=HISTORICAL_READ_ELIGIBILITY_POLICY,
-                min_boundary_anchor=1,
-                min_informative_reads=1,
-            )
-            row = evidence[(family["family_id"], sample)]
-            actual = (
-                scalar.excision_junction_reads,
-                scalar.left_boundary_reads,
-                scalar.right_boundary_reads,
-                scalar.exon_intron_boundary_reads,
-                scalar.complete_intron_spanning_reads,
-                scalar.intronic_deletion_reads,
-                scalar.complete_intron_deletion_reads,
-                scalar.informative_observations,
-            )
-            expected = (
-                row["raw_skips"],
-                row["left_crossings"],
-                row["right_crossings"],
-                row["either_crossing"],
-                row["complete_spans"],
-                row["overlapping_deletions"],
-                row["complete_deletions"],
-                row["informative_records"],
-            )
-            if actual != expected:
-                raise AssertionError((family["family_id"], sample, actual, expected))
-            if scalar.intronic_body_depths is None:
-                raise AssertionError("Present scalar cell lacks depth")
-            expected_runs = _runs(scalar.intronic_body_depths, start)
-            actual_runs = [
-                (run["start0"], run["end0"], run["depth"])
-                for run in coverage
-                if run["family_id"] == family["family_id"] and run["sample_id"] == sample
-            ]
-            if actual_runs != expected_runs:
-                raise AssertionError((family["family_id"], sample, actual_runs, expected_runs))
-            compared += 1
+    try:
+        _, tables = read_measurements(root / "measurements")
+        samples = [f"sample-{index}" for index in (1, 2)]
+        evidence = {
+            (row["family_id"], row["sample_id"]): row for row in tables["evidence"].to_dicts()
+        }
+        coverage = tables["coverage"].to_dicts()
+        compared = 0
+        for family in tables["evidence"].unique(subset=["family_id"]).sort("start0").to_dicts():
+            start, end = family["start0"], family["end0"]
+            for sample in samples:
+                scalar = measure_sample_intron_evidence(
+                    root / f"{sample}.bam",
+                    sample_id=sample,
+                    chrom="toy",
+                    intron_start=start + 1,
+                    intron_end=end,
+                    strand=".",
+                    policy=HISTORICAL_READ_ELIGIBILITY_POLICY,
+                    min_boundary_anchor=1,
+                    min_informative_reads=1,
+                )
+                row = evidence[(family["family_id"], sample)]
+                actual = (
+                    scalar.excision_junction_reads,
+                    scalar.left_boundary_reads,
+                    scalar.right_boundary_reads,
+                    scalar.exon_intron_boundary_reads,
+                    scalar.complete_intron_spanning_reads,
+                    scalar.intronic_deletion_reads,
+                    scalar.complete_intron_deletion_reads,
+                    scalar.informative_observations,
+                )
+                expected = (
+                    row["raw_skips"],
+                    row["left_crossings"],
+                    row["right_crossings"],
+                    row["either_crossing"],
+                    row["complete_spans"],
+                    row["overlapping_deletions"],
+                    row["complete_deletions"],
+                    row["informative_records"],
+                )
+                if actual != expected:
+                    raise AssertionError((family["family_id"], sample, actual, expected))
+                if scalar.intronic_body_depths is None:
+                    raise AssertionError("Present scalar cell lacks depth")
+                expected_runs = _runs(scalar.intronic_body_depths, start)
+                actual_runs = [
+                    (run["start0"], run["end0"], run["depth"])
+                    for run in coverage
+                    if run["family_id"] == family["family_id"] and run["sample_id"] == sample
+                ]
+                if actual_runs != expected_runs:
+                    raise AssertionError((family["family_id"], sample, actual_runs, expected_runs))
+                compared += 1
+    finally:
+        namespace["open_alignment_file"] = original_open
+        namespace["compute_file_sha256"] = original_digest
     elapsed = time.perf_counter() - before
-    namespace["open_alignment_file"] = original_open
-    namespace["compute_file_sha256"] = original_digest
     return {
         "full_cell_equality": True,
         "compared_cells": compared,
@@ -358,6 +389,7 @@ def main() -> None:
     parser.add_argument("--dense", action="store_true")
     parser.add_argument("--extra-work", action="store_true")
     parser.add_argument("--receipted-work", action="store_true")
+    parser.add_argument("--double-pass", action="store_true")
     args = parser.parse_args()
     if args.mode == "prepare":
         if args.events is None:
@@ -370,6 +402,7 @@ def main() -> None:
                 args.root,
                 extra_work=args.extra_work,
                 receipted_work=args.receipted_work,
+                double_pass=args.double_pass,
             )
             if args.mode == "producer"
             else oracle(args.root)

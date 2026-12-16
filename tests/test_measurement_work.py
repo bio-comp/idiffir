@@ -26,7 +26,7 @@ from tests.helpers.measurement_scaling import prepare
 
 class CountingFamilies(Sequence[Family]):
     def __init__(self, values: Sequence[Family], visits: list[int]) -> None:
-        self._values = tuple(values)
+        self._values = values
         self._visits = visits
 
     def __len__(self) -> int:
@@ -39,6 +39,10 @@ class CountingFamilies(Sequence[Family]):
     def __getitem__(self, index: slice) -> Sequence[Family]: ...
 
     def __getitem__(self, index: int | slice) -> Family | Sequence[Family]:
+        if isinstance(index, slice):
+            values = self._values[index]
+            self._visits[0] += len(values)
+            return values
         self._visits[0] += 1
         return self._values[index]
 
@@ -48,27 +52,56 @@ class CountingFamilies(Sequence[Family]):
             yield value
 
 
+class CountingRow(dict[str, object]):
+    def __init__(self, row: dict[str, object], accesses: list[int]) -> None:
+        super().__init__(row)
+        self._accesses = accesses
+
+    def __getitem__(self, key: str) -> object:
+        self._accesses[0] += 1
+        return super().__getitem__(key)
+
+
 @dataclass
 class RowCounts:
     calls: int = 0
     rows: int = 0
+    accesses: int = 0
 
 
 @contextmanager
 def count_iter_rows() -> Iterator[RowCounts]:
-    """Count actual DataFrame row visits and iter_rows entries."""
+    """Count row materialization and subsequent key access."""
     counts = RowCounts()
-    original = pl.DataFrame.iter_rows
+    accesses = [0]
+    original_rows = pl.DataFrame.iter_rows
+    original_dicts = pl.DataFrame.to_dicts
+
+    def wrap(row: dict[str, object]) -> CountingRow:
+        return CountingRow(row, accesses)
 
     def counted(frame: pl.DataFrame, *, named: bool = False) -> Iterator[object]:
         counts.calls += 1
-        rows: Iterator[object] = original(frame, named=True) if named else original(frame)
-        for row in rows:
-            counts.rows += 1
-            yield row
+        if named:
+            for row in original_rows(frame, named=True):
+                counts.rows += 1
+                yield wrap(row)
+        else:
+            for record in original_rows(frame):
+                counts.rows += 1
+                yield record
 
-    with patch.object(pl.DataFrame, "iter_rows", counted):
-        yield counts
+    def counted_dicts(frame: pl.DataFrame) -> list[dict[str, object]]:
+        return [wrap(row) for row in original_dicts(frame)]
+
+    with (
+        patch.object(pl.DataFrame, "iter_rows", counted),
+        patch.object(pl.DataFrame, "to_dicts", counted_dicts),
+    ):
+        try:
+            yield counts
+        finally:
+            counts.accesses = accesses[0]
 
 
 @pytest.mark.parametrize("events", [10, 100, 1000])
@@ -129,6 +162,8 @@ def test_fixed_density_family_and_event_work_is_linear(tmp_path: Path, events: i
         verifier._verify_assessments(catalog_tables, evidence, assessments)
     assert read_events.calls <= 3
     assert read_events.rows <= 3 * events
+    assert build_events.accesses <= 40 * events
+    assert read_events.accesses <= 40 * events
     print(
         "MEASUREMENT_WORK",
         events,
@@ -154,3 +189,16 @@ def test_modeled_full_materialization_exceeds_family_bound(tmp_path: Path) -> No
         list(counted)  # the rejected implementation materializes every family per record
     assert visits[0] == 200 * 100
     assert visits[0] > 4 * 200 + 4 * 100
+
+
+def test_materialized_event_rescan_exceeds_access_bound(tmp_path: Path) -> None:
+    root = tmp_path / "events"
+    prepare(root, 100, dense=False)
+    _, catalog_tables = read_catalog(root / "catalog")
+    with count_iter_rows() as counts:
+        rows = catalog_tables["events"].to_dicts()
+        for event in rows:
+            for other in rows:
+                if event["family_id"] == other["family_id"]:
+                    continue
+    assert counts.accesses > 40 * 100

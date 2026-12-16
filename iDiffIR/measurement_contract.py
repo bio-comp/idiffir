@@ -216,6 +216,8 @@ def validate_source_inventory(sources: Sequence[SourceDigest]) -> str:
         pure = PurePosixPath(path)
         if (
             not path
+            or path in {".", ".."}
+            or "\x00" in path
             or pure.is_absolute()
             or pure.as_posix() != path
             or {"", ".", ".."} & set(pure.parts)

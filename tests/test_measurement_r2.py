@@ -71,9 +71,13 @@ def test_terminal_clipping_on_exact_skip(tmp_path: Path) -> None:
     assert (row["raw_skips"], row["passing_skips"], row["aligned_read_bases"]) == (1, 1, 0)
 
 
-@pytest.mark.parametrize("cigar", ["18M1S18M", "18M1H18M", "5M0D5M", "5M0D5M"])
-def test_invalid_internal_clipping_and_zero_length_operations(tmp_path: Path, cigar: str) -> None:
-    start = 92 if "18M" in cigar else 5
+@pytest.mark.parametrize(
+    ("start", "cigar"),
+    [(5, "5M0D5M"), (105, "5M0D5M"), (92, "18M1S18M"), (92, "18M1H18M")],
+)
+def test_invalid_internal_clipping_and_zero_length_operations(
+    tmp_path: Path, start: int, cigar: str
+) -> None:
     with pytest.raises(ValueError, match="CIGAR|operation|clipping"):
         _measure_records(tmp_path, [{"name": "bad", "start": start, "cigar": cigar}], "bad")
 
@@ -152,7 +156,7 @@ def test_impossible_left_and_right_crossing_sufficiency(tmp_path: Path) -> None:
             ),
         }
         _reseal(output, frames)
-        _assert_rejected_api_and_cli(output, "crossing lacks body depth")
+        _assert_rejected_api_and_cli(output, "Crossing anchor")
 
 
 def test_body_record_minimum_rejected(tmp_path: Path) -> None:
@@ -317,6 +321,16 @@ def test_required_executable_source_inventory(tmp_path: Path) -> None:
         )
     _inventory_case(tmp_path, "empty-path", [{"path": "", "sha256": "0" * 64}])
     _inventory_case(tmp_path, "duplicate", [sources[0], sources[0], *sources[1:]])
+    for name, path in (
+        ("whole-path-dot", "."),
+        ("embedded-nul", "src/abc\x00.py"),
+        ("parent-traversal", "extra/../extra.py"),
+    ):
+        _inventory_case(
+            tmp_path,
+            name,
+            sorted([{"path": path, "sha256": "a" * 64}, *sources], key=lambda item: item["path"]),
+        )
 
     output = _alpha_bundle(tmp_path / "aggregate")
     values = json.loads((output / "manifest.json").read_bytes())

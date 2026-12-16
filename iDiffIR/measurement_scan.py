@@ -368,9 +368,13 @@ def _sweep_contig(
             _finish_family(active.pop(family_id), sample_id, evidence, coverage)
     while next_family < len(families) and families[next_family].start0 <= upper:
         family = families[next_family]
+        if family.contig != contig.id:
+            raise ValueError("Family/record contig disagreement")
         active[family.family_id] = FamilyAccumulator(family)
         next_family += 1
     for acc in active.values():
+        if acc.family.contig != contig.id:
+            raise ValueError("Active family/record contig disagreement")
         if acc.family.start0 <= upper and acc.family.end0 >= lower:
             _accumulate_record(
                 geometry,
