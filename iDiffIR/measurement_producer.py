@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,11 +16,11 @@ import polars as pl
 from iDiffIR.annotation import compute_file_sha256
 from iDiffIR.discovery import _publish
 from iDiffIR.discovery_catalog import TableReceipt, read_catalog
-from iDiffIR.discovery_contract import canonical_hash
 from iDiffIR.discovery_scan import verify_fasta
 from iDiffIR.measurement_contract import (
     MEASUREMENT_KEYS,
     MEASUREMENT_SCHEMAS,
+    REQUIRED_SOURCE_PATHS,
     MeasurementExecutable,
     MeasurementManifest,
     MeasurementPlan,
@@ -28,6 +29,7 @@ from iDiffIR.measurement_contract import (
     Tables,
     logical_digest,
     measurement_identity,
+    validate_source_inventory,
 )
 from iDiffIR.measurement_scan import Family, FamilyAccumulator, OperationReceipt, sweep_sample
 
@@ -101,23 +103,11 @@ def _snapshot(
 def _executable() -> MeasurementExecutable:
     package = Path(__file__).parent
     root = package.parent
-    paths = sorted(
-        {
-            *package.glob("measurement*.py"),
-            package / "annotation.py",
-            package / "BamfileIO.py",
-            package / "discovery.py",
-            package / "discovery_catalog.py",
-            package / "discovery_contract.py",
-            package / "discovery_scan.py",
-            root / "scripts" / "measure.py",
-        }
-    )
     sources = tuple(
-        SourceDigest(path=str(path.relative_to(root)), sha256=compute_file_sha256(path))
-        for path in paths
+        SourceDigest(path=relative, sha256=compute_file_sha256(root / relative))
+        for relative in REQUIRED_SOURCE_PATHS
     )
-    source_sha = canonical_hash([(source.path, source.sha256) for source in sources])
+    source_sha = validate_source_inventory(sources)
     packaged = package / "_build_provenance.json"
     if packaged.is_file():
         values = json.loads(packaged.read_bytes())
@@ -255,16 +245,28 @@ def _complete_cells(
 
 
 def _assessments(catalog_tables: Tables, evidence: list[Row]) -> list[Row]:
-    states = {(row["family_id"], row["sample_id"]): row for row in evidence}
+    states_by_family: dict[str, list[tuple[str, Row]]] = {}
+    for state in evidence:
+        states_by_family.setdefault(cast(str, state["family_id"]), []).append(
+            (cast(str, state["sample_id"]), state)
+        )
     strands: dict[str, set[str]] = {}
+    starts: Counter[tuple[str, int]] = Counter()
+    ends: Counter[tuple[str, int]] = Counter()
     for event in catalog_tables["events"].iter_rows(named=True):
         event_family_id = cast(str, event["family_id"])
         strands.setdefault(event_family_id, set()).add(cast(str, event["strand"]))
+        starts[(cast(str, event["contig"]), cast(int, event["start0"]))] += 1
+        ends[(cast(str, event["contig"]), cast(int, event["end0"]))] += 1
     rows: list[Row] = []
     for event in catalog_tables["events"].iter_rows(named=True):
-        for (family_id, sample_id), state in states.items():
-            if family_id != cast(str, event["family_id"]):
-                continue
+        family_id = cast(str, event["family_id"])
+        contig = cast(str, event["contig"])
+        shared = (
+            starts[(contig, cast(int, event["start0"]))] > 1
+            or ends[(contig, cast(int, event["end0"]))] > 1
+        )
+        for sample_id, state in states_by_family.get(family_id, []):
             rows.append(
                 {
                     "event_id": event["event_id"],
@@ -279,13 +281,8 @@ def _assessments(catalog_tables: Tables, evidence: list[Row]) -> list[Row]:
                     "transcript_donor": None,
                     "transcript_acceptor": None,
                     "annotation_context": "exon_overlap_antisense_and_alternative_ends_unassessed",
-                    "opposite_strand_ambiguity": {"+", "-"} <= strands[cast(str, family_id)],
-                    "shared_endpoints": any(
-                        other["event_id"] != event["event_id"]
-                        and other["contig"] == event["contig"]
-                        and (other["start0"] == event["start0"] or other["end0"] == event["end0"])
-                        for other in catalog_tables["events"].iter_rows(named=True)
-                    ),
+                    "opposite_strand_ambiguity": {"+", "-"} <= strands[family_id],
+                    "shared_endpoints": shared,
                 }
             )
     return rows

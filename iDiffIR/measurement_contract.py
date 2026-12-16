@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
+from pathlib import PurePosixPath
 from typing import Annotated, Literal, Self
 
 import polars as pl
@@ -19,6 +22,20 @@ from iDiffIR.discovery_contract import (
 
 Count = Annotated[int, Field(ge=0)]
 NullableCount = Count | None
+REQUIRED_SOURCE_PATHS: tuple[str, ...] = (
+    "iDiffIR/BamfileIO.py",
+    "iDiffIR/annotation.py",
+    "iDiffIR/discovery.py",
+    "iDiffIR/discovery_catalog.py",
+    "iDiffIR/discovery_contract.py",
+    "iDiffIR/discovery_scan.py",
+    "iDiffIR/measurement.py",
+    "iDiffIR/measurement_bundle.py",
+    "iDiffIR/measurement_contract.py",
+    "iDiffIR/measurement_producer.py",
+    "iDiffIR/measurement_scan.py",
+    "scripts/measure.py",
+)
 
 MEASUREMENT_TABLES = ("samples", "assessments", "evidence", "coverage", "audit")
 MEASUREMENT_KEYS = {
@@ -186,6 +203,30 @@ class MeasurementPlan(Contract):
 class SourceDigest(Contract):
     path: str
     sha256: Digest
+
+
+def validate_source_inventory(sources: Sequence[SourceDigest]) -> str:
+    """Require the complete canonical source set and return its aggregate."""
+    if not sources:
+        raise ValueError("Invalid executable source inventory")
+    paths = [source.path for source in sources]
+    if paths != sorted(paths) or len(set(paths)) != len(paths):
+        raise ValueError("Invalid executable source inventory")
+    for path in paths:
+        pure = PurePosixPath(path)
+        if (
+            not path
+            or pure.is_absolute()
+            or pure.as_posix() != path
+            or {"", ".", ".."} & set(pure.parts)
+        ):
+            raise ValueError("Invalid executable source inventory")
+    if not set(REQUIRED_SOURCE_PATHS) <= set(paths):
+        raise ValueError("Invalid executable source inventory")
+    for source in sources:
+        if re.fullmatch(r"[0-9a-f]{64}", source.sha256) is None:
+            raise ValueError("Invalid executable source digest")
+    return canonical_hash([(source.path, source.sha256) for source in sources])
 
 
 class MeasurementExecutable(Contract):

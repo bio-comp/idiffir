@@ -31,6 +31,7 @@ import iDiffIR
 from iDiffIR.annotation import compute_file_sha256
 from iDiffIR.discovery_catalog import CatalogManifest, read_catalog
 from iDiffIR.measurement_bundle import read_measurements
+from iDiffIR.measurement_contract import REQUIRED_SOURCE_PATHS
 from iDiffIR.results import load_result_bundle
 
 
@@ -332,6 +333,8 @@ def _measurement_smoke(
     meta, tables = read_measurements(output, expected_id=measurement_id)
     if meta.measurement_id != measurement_id:
         raise RuntimeError("Installed measurement identity disagreement")
+    if not set(REQUIRED_SOURCE_PATHS) <= {source.path for source in meta.executable.sources}:
+        raise RuntimeError("Installed wheel lacks required executable source inventory")
     expected = {
         "raw_skips": 12,
         "passing_skips": 12,

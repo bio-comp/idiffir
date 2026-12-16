@@ -80,13 +80,30 @@ def _validate_cigar(cigar: list[tuple[int, int]]) -> list[CigarOp]:
         if operation is None or length <= 0:
             raise ValueError(f"Invalid CIGAR operation {code}, length {length}")
         operations.append(operation)
-    internal = operations[1:-1]
-    if any(op is CigarOp.SOFT_CLIP for op in internal) or any(
-        op is CigarOp.HARD_CLIP for op in internal
-    ):
-        raise ValueError("Illegal internal clipping in CIGAR")
     if any(op not in _SUPPORTED_OPS for op in operations):
         raise ValueError("Unsupported CIGAR operation")
+    # SAM v1.6 §1.4: H may occur only as an outer end operation; S may occur
+    # only at an end, possibly inside that outer H.
+    if any(
+        op is CigarOp.HARD_CLIP and index not in (0, len(operations) - 1)
+        for index, op in enumerate(operations)
+    ):
+        raise ValueError("Illegal internal hard clipping in CIGAR")
+    core_start = 1 if operations[0] is CigarOp.HARD_CLIP else 0
+    core_end = len(operations) - 1 if operations[-1] is CigarOp.HARD_CLIP else len(operations)
+    core = operations[core_start:core_end]
+    first_non_soft = next(
+        (index for index, op in enumerate(core) if op is not CigarOp.SOFT_CLIP), len(core)
+    )
+    last_non_soft = next(
+        (index for index in range(len(core) - 1, -1, -1) if core[index] is not CigarOp.SOFT_CLIP),
+        -1,
+    )
+    if any(
+        op is CigarOp.SOFT_CLIP and first_non_soft <= index <= last_non_soft
+        for index, op in enumerate(core)
+    ):
+        raise ValueError("Illegal internal soft clipping in CIGAR")
     return operations
 
 
@@ -332,10 +349,11 @@ def _finish_family(
 
 
 def _sweep_contig(
-    stream: pysam.AlignmentFile,
-    read: pysam.AlignedSegment,
+    geometry: RecordGeometry,
+    read_start: int,
+    read_end: int,
     contig: Contig,
-    families: list[Family],
+    families: Sequence[Family],
     active: dict[str, FamilyAccumulator],
     next_family: int,
     plan: MeasurementPlan,
@@ -343,13 +361,7 @@ def _sweep_contig(
     evidence: list[Row],
     coverage: list[Row],
 ) -> int:
-    if any(family.contig != contig.id for family in families):
-        raise ValueError("Family/record contig disagreement")
-    read_end = read.reference_end
-    if read_end is None:
-        raise ValueError("Invalid aligned CIGAR/reference bounds")
-    geometry = _record_geometry(read, contig.length)
-    lower = read.reference_start - plan.policy.min_boundary_anchor
+    lower = read_start - plan.policy.min_boundary_anchor
     upper = read_end + plan.policy.min_boundary_anchor
     for family_id in list(active):
         if active[family_id].family.end0 < lower:
@@ -436,26 +448,30 @@ def sweep_sample(
         for read in stream.fetch(until_eof=True):
             sequential += 1
             previous, unplaced = _ordered_position(read, previous, unplaced)
-            reason, _ = eligibility(read, _discovery_policy(plan))
-            reasons[reason] += 1
+            contig: Contig | None = None
+            geometry: RecordGeometry | None = None
             if not read.is_unmapped:
                 if read.reference_name is None:
                     raise ValueError("Mapped record lacks contig identity")
-                contig_records[mapping[read.reference_name][0].id] += 1
+                contig, _ = mapping[read.reference_name]
+                geometry = _record_geometry(read, contig.length)
+                contig_records[contig.id] += 1
                 fingerprints[read.reference_name].update(stream.tell().to_bytes(8, "big"))
+            reason, _ = eligibility(read, _discovery_policy(plan))
+            reasons[reason] += 1
             if reason != "eligible":
                 continue
-            if read.reference_name is None:
+            if contig is None or geometry is None or read.reference_end is None:
                 raise ValueError("Mapped eligible record lacks contig identity")
-            contig, _ = mapping[read.reference_name]
             contig_eligible[contig.id] += 1
             if active_contig != contig.id:
                 for family_id in list(active):
                     _finish_family(active.pop(family_id), sample.sample_id, evidence, coverage)
                 active_contig = contig.id
             next_family[contig.id] = _sweep_contig(
-                stream,
-                read,
+                geometry,
+                read.reference_start,
+                read.reference_end,
                 contig,
                 by_contig.get(contig.id, []),
                 active,

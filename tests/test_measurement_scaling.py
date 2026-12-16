@@ -22,6 +22,7 @@ def _call(
     *,
     dense: bool = False,
     extra_work: bool = False,
+    receipted_work: bool = False,
 ) -> dict[str, Any]:
     command = [sys.executable, str(HELPER), mode, str(root)]
     if events is not None:
@@ -30,6 +31,8 @@ def _call(
         command.append("--dense")
     if extra_work:
         command.append("--extra-work")
+    if receipted_work:
+        command.append("--receipted-work")
     env = dict(os.environ, PYTHONHASHSEED="6401")
     completed = subprocess.run(command, capture_output=True, text=True, env=env, check=False)
     if completed.returncode:
@@ -49,6 +52,8 @@ def test_scaling_envelope_and_serial_equality(tmp_path: Path, events: int, dense
     expected_records = events * 2
     assert producer["whole_file_hashes"] == 8
     assert producer["file_opens"] == 2
+    assert producer["observed_whole_file_hashes"] == 8
+    assert producer["observed_file_opens"] == 2
     assert producer["sequential_records"] == expected_records
     assert producer["indexed_records"] == expected_records
     assert oracle["full_cell_equality"]
@@ -69,11 +74,24 @@ def test_scaling_envelope_and_serial_equality(tmp_path: Path, events: int, dense
 def test_injected_real_digest_and_open_calls_are_visible(tmp_path: Path) -> None:
     baseline_root = tmp_path / "baseline"
     injected_root = tmp_path / "injected"
-    _call("prepare", baseline_root, 10)
-    _call("prepare", injected_root, 10)
+    receipted_root = tmp_path / "receipted"
+    for root in (baseline_root, injected_root, receipted_root):
+        _call("prepare", root, 10)
     baseline = _call("producer", baseline_root)
     injected = _call("producer", injected_root, extra_work=True)
+    receipted = _call("producer", receipted_root, receipted_work=True)
     assert (baseline["whole_file_hashes"], baseline["file_opens"]) == (8, 2)
-    assert (injected["whole_file_hashes"], injected["file_opens"]) == (10, 4)
-    assert injected["measurement_id"] == baseline["measurement_id"]
-    print("MEASUREMENT_INSTRUMENTATION " + json.dumps({"baseline": baseline, "injected": injected}))
+    assert (baseline["observed_whole_file_hashes"], baseline["observed_file_opens"]) == (8, 2)
+    # Actual extra producer calls are observed even though the stale audit still
+    # reports 8/2; a harness that trusts only the audit must fail this assertion.
+    assert (injected["observed_whole_file_hashes"], injected["observed_file_opens"]) == (10, 4)
+    assert (injected["whole_file_hashes"], injected["file_opens"]) == (8, 2)
+    assert (injected["whole_file_hashes"], injected["file_opens"]) != (10, 4)
+    # The normal instrumented boundary records the same extra work.
+    assert (receipted["observed_whole_file_hashes"], receipted["observed_file_opens"]) == (10, 4)
+    assert (receipted["whole_file_hashes"], receipted["file_opens"]) == (10, 4)
+    assert injected["measurement_id"] == receipted["measurement_id"] == baseline["measurement_id"]
+    print(
+        "MEASUREMENT_INSTRUMENTATION "
+        + json.dumps({"baseline": baseline, "injected": injected, "receipted": receipted})
+    )

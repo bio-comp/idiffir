@@ -118,20 +118,43 @@ def _receipt(elapsed: float) -> dict[str, Any]:
     }
 
 
-def producer(root: Path, *, extra_work: bool = False) -> dict[str, object]:
-    before = time.perf_counter()
-    if extra_work:
-        import iDiffIR.measurement_producer as producer_module
+def producer(
+    root: Path, *, extra_work: bool = False, receipted_work: bool = False
+) -> dict[str, object]:
+    import iDiffIR.measurement_producer as producer_module
 
-        original_snapshot = producer_module._snapshot
+    observed = {"sha": 0, "opens": 0}
+    real_digest = cast(Callable[[Path], str], producer_module.__dict__["compute_file_sha256"])
+    real_alignment = pysam.AlignmentFile
 
-        def injected_snapshot(
-            plan: MeasurementPlan,
-            request_root: Path,
-            scratch: Path,
-            operations: dict[str, OperationReceipt],
-        ) -> MeasurementPlan:
-            for sample_id, receipt in operations.items():
+    def counted_digest(path: Path) -> str:
+        if str(path).endswith((".bam", ".bai", ".csi", ".index")):
+            observed["sha"] += 1
+        return real_digest(path)
+
+    def counted_alignment(
+        filepath: str,
+        mode: str = "rb",
+        *,
+        index_filename: str | None = None,
+        require_index: bool = False,
+    ) -> pysam.AlignmentFile:
+        stream = real_alignment(
+            filepath, mode, index_filename=index_filename, require_index=require_index
+        )
+        observed["opens"] += 1
+        return stream
+
+    original_snapshot = producer_module._snapshot
+
+    def injected_snapshot(
+        plan: MeasurementPlan,
+        request_root: Path,
+        scratch: Path,
+        operations: dict[str, OperationReceipt],
+    ) -> MeasurementPlan:
+        for sample_id, receipt in operations.items():
+            if receipted_work:
                 _measured_digest(request_root / f"{sample_id}.bam", receipt)
                 with _open_bam(
                     request_root / f"{sample_id}.bam",
@@ -139,19 +162,30 @@ def producer(root: Path, *, extra_work: bool = False) -> dict[str, object]:
                     receipt,
                 ):
                     pass
-            return original_snapshot(plan, request_root, scratch, operations)
+            else:
+                counted_digest(request_root / f"{sample_id}.bam")
+                with counted_alignment(
+                    str(request_root / f"{sample_id}.bam"),
+                    "rb",
+                    index_filename=str(request_root / f"{sample_id}.bam.bai"),
+                    require_index=True,
+                ):
+                    pass
+        return original_snapshot(plan, request_root, scratch, operations)
 
-        producer_module._snapshot = injected_snapshot
-        try:
-            manifest = build_measurements(
-                root / "samples.json", root / "catalog", root / "measurements"
-            )
-        finally:
-            producer_module._snapshot = original_snapshot
-    else:
+    before = time.perf_counter()
+    producer_module.__dict__["compute_file_sha256"] = counted_digest
+    pysam.__dict__["AlignmentFile"] = counted_alignment
+    try:
+        if extra_work or receipted_work:
+            producer_module._snapshot = injected_snapshot
         manifest = build_measurements(
             root / "samples.json", root / "catalog", root / "measurements"
         )
+    finally:
+        producer_module._snapshot = original_snapshot
+        producer_module.__dict__["compute_file_sha256"] = real_digest
+        pysam.__dict__["AlignmentFile"] = real_alignment
     elapsed = time.perf_counter() - before
     _, tables = read_measurements(root / "measurements")
     audit = tables["audit"].to_dicts()
@@ -159,6 +193,8 @@ def producer(root: Path, *, extra_work: bool = False) -> dict[str, object]:
         "measurement_id": manifest.measurement_id,
         "whole_file_hashes": sum(row["whole_file_hashes"] for row in audit),
         "file_opens": sum(row["file_opens"] for row in audit),
+        "observed_whole_file_hashes": observed["sha"],
+        "observed_file_opens": observed["opens"],
         "sequential_records": sum(row["sequential_records"] for row in audit),
         "indexed_records": sum(row["indexed_records"] for row in audit),
         **_receipt(elapsed),
@@ -321,6 +357,7 @@ def main() -> None:
     parser.add_argument("--events", type=int)
     parser.add_argument("--dense", action="store_true")
     parser.add_argument("--extra-work", action="store_true")
+    parser.add_argument("--receipted-work", action="store_true")
     args = parser.parse_args()
     if args.mode == "prepare":
         if args.events is None:
@@ -329,7 +366,11 @@ def main() -> None:
         result: dict[str, Any] = {"prepared": args.events, "dense": args.dense}
     else:
         result = (
-            producer(args.root, extra_work=args.extra_work)
+            producer(
+                args.root,
+                extra_work=args.extra_work,
+                receipted_work=args.receipted_work,
+            )
             if args.mode == "producer"
             else oracle(args.root)
         )
