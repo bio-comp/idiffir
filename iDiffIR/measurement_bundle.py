@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
+from itertools import combinations
 from pathlib import Path
 from typing import cast
 
@@ -494,6 +495,91 @@ def _verify_crossing_bounds(
         raise ValueError("Passing skip lacks reference flank for declared anchors")
 
 
+def _mandatory_intervals(
+    mask: int, start: int, end: int, anchor: int
+) -> tuple[tuple[int, int], ...]:
+    if mask & SPAN:
+        return ((start, end),)
+    body_anchor = min(anchor, end - start)
+    intervals: list[tuple[int, int]] = []
+    if mask & LEFT:
+        intervals.append((start, start + body_anchor))
+    if mask & RIGHT:
+        intervals.append((end - body_anchor, end))
+    return tuple(intervals)
+
+
+def _union_length(intervals: tuple[tuple[int, int], ...]) -> int:
+    if not intervals:
+        return 0
+    total = 0
+    ordered = sorted(intervals)
+    left, right = ordered[0]
+    for next_left, next_right in ordered[1:]:
+        if next_left > right:
+            total += right - left
+            left, right = next_left, next_right
+        else:
+            right = max(right, next_right)
+    return total + right - left
+
+
+def _verify_mandatory_coverage(
+    masks: list[tuple[int, int]], start: int, end: int, anchor: int, aligned: int
+) -> None:
+    required = sum(
+        count * max(1, _union_length(_mandatory_intervals(mask, start, end, anchor)))
+        for mask, count in masks
+        if mask & BODY
+    )
+    if aligned < required:
+        raise ValueError("Aligned read-bases do not cover mandatory mask intervals")
+
+
+def _verify_deletion_capacity(
+    masks: list[tuple[int, int]],
+    runs: list[Row],
+    *,
+    start: int,
+    end: int,
+    anchor: int,
+    body_records: int,
+) -> None:
+    groups: Counter[tuple[tuple[int, int], ...]] = Counter()
+    for mask, count in masks:
+        if mask & BODY and mask & OVERLAP_DELETE:
+            groups[_mandatory_intervals(mask, start, end, anchor)] += count
+    if not groups:
+        return
+    boundaries = sorted(
+        {start, end, *(value for intervals in groups for pair in intervals for value in pair)}
+    )
+    entries = list(groups.items())
+    for size in range(1, len(entries) + 1):
+        for subset in combinations(entries, size):
+            required = sum(count for _, count in subset)
+            available = 0
+            for run in runs:
+                run_start = cast(int, run["start0"])
+                run_end = cast(int, run["end0"])
+                depth = cast(int, run["depth"])
+                points = sorted(
+                    {run_start, run_end, *(p for p in boundaries if run_start < p < run_end)}
+                )
+                for left, right in zip(points, points[1:], strict=False):
+                    width = right - left
+                    if width <= 0:
+                        continue
+                    eligible = sum(
+                        count
+                        for intervals, count in subset
+                        if not any(a <= left and right <= b for a, b in intervals)
+                    )
+                    available += width * min(body_records - depth, eligible)
+            if available < required:
+                raise ValueError("Insufficient capacity for overlapping deletions")
+
+
 def _verify_present_cell(
     manifest: MeasurementManifest,
     row: Row,
@@ -509,8 +595,16 @@ def _verify_present_cell(
     spans = _channel_count(masks, SPAN)
     deleted_bodies = sum(count for mask, count in masks if mask & BODY and mask & OVERLAP_DELETE)
     length = cast(int, row["body_length"])
+    start = cast(int, family["start0"])
+    end = cast(int, family["end0"])
+    anchor = manifest.inputs.policy.min_boundary_anchor
     aligned = cast(int, row["aligned_read_bases"])
     covered = cast(int, row["covered_bases"])
+    if length == 1:
+        if any(mask & BODY and not mask & SPAN for mask, _ in masks):
+            raise ValueError("One-base BODY requires SPAN")
+        if any(mask & OVERLAP_DELETE and not mask & COMPLETE_DELETE for mask, _ in masks):
+            raise ValueError("One-base overlapping deletion requires complete deletion")
     if (
         (body_records == 0) != (aligned == 0)
         or aligned < covered
@@ -518,6 +612,15 @@ def _verify_present_cell(
         or aligned < spans * length + (body_records - spans)
     ):
         raise ValueError("BODY records and read-base totals do not reconcile")
+    _verify_mandatory_coverage(masks, start, end, anchor, aligned)
+    _verify_deletion_capacity(
+        masks,
+        runs,
+        start=start,
+        end=end,
+        anchor=anchor,
+        body_records=body_records,
+    )
     _verify_coverage(row, family, runs, body_records)
     _verify_crossing_bounds(manifest, row, family, runs, masks)
     _verify_support(manifest, row)

@@ -135,9 +135,10 @@ def producer(
     real_validate = scan_module._validate_index
 
     def counted_digest(path: Path) -> str:
+        value = real_digest(path)
         if str(path).endswith((".bam", ".bai", ".csi", ".index")):
             observed["sha"] += 1
-        return real_digest(path)
+        return value
 
     def counted_alignment(
         filepath: str,

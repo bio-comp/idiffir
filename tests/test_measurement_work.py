@@ -18,7 +18,7 @@ from iDiffIR import measurement_scan as scan
 from iDiffIR.discovery_catalog import read_catalog
 from iDiffIR.discovery_contract import Contig
 from iDiffIR.measurement_bundle import read_measurements
-from iDiffIR.measurement_contract import MeasurementPlan, Row
+from iDiffIR.measurement_contract import MeasurementPlan, Row, Tables
 from iDiffIR.measurement_producer import build_measurements
 from iDiffIR.measurement_scan import Family, RecordGeometry
 from tests.helpers.measurement_scaling import prepare
@@ -60,6 +60,10 @@ class CountingRow(dict[str, object]):
     def __getitem__(self, key: str) -> object:
         self._accesses[0] += 1
         return super().__getitem__(key)
+
+    def get(self, key: str, default: object = None) -> object:
+        self._accesses[0] += 1
+        return super().get(key, default)
 
 
 @dataclass
@@ -189,6 +193,70 @@ def test_modeled_full_materialization_exceeds_family_bound(tmp_path: Path) -> No
         list(counted)  # the rejected implementation materializes every family per record
     assert visits[0] == 200 * 100
     assert visits[0] > 4 * 200 + 4 * 100
+
+
+def test_per_event_evidence_scan_is_detected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "evidence-scan"
+    prepare(root, 100, dense=False)
+    build_measurements(root / "samples.json", root / "catalog", root / "measurements")
+    _, catalog_tables = read_catalog(root / "catalog")
+    _, tables = read_measurements(root / "measurements")
+    accesses = [0]
+    evidence: list[Row] = [CountingRow(row, accesses) for row in tables["evidence"].to_dicts()]
+    real = producer._assessments
+
+    def scanning(catalog: Tables, rows: list[Row]) -> list[Row]:
+        for event in catalog["events"].iter_rows(named=True):
+            for row in rows:
+                _ = event["family_id"], row["family_id"]
+        return real(catalog, rows)
+
+    monkeypatch.setattr(producer, "_assessments", scanning)
+    scanning(catalog_tables, evidence)
+    assert accesses[0] > 40 * 100
+
+
+def test_per_assessment_state_search_is_detected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "state-search"
+    prepare(root, 100, dense=False)
+    build_measurements(root / "samples.json", root / "catalog", root / "measurements")
+    _, catalog_tables = read_catalog(root / "catalog")
+    _, tables = read_measurements(root / "measurements")
+    accesses = [0]
+    evidence: list[Row] = [CountingRow(row, accesses) for row in tables["evidence"].to_dicts()]
+    assessments = tables["assessments"].to_dicts()
+    real = verifier._verify_assessments
+
+    def searching(catalog: Tables, rows: list[Row], outputs: list[Row]) -> None:
+        for output in outputs:
+            match = next(
+                row
+                for row in rows
+                if row["family_id"] == output["family_id"]
+                and row["sample_id"] == output["sample_id"]
+            )
+            _ = match["support"]
+        real(catalog, rows, outputs)
+
+    monkeypatch.setattr(verifier, "_verify_assessments", searching)
+    searching(catalog_tables, evidence, assessments)
+    assert accesses[0] > 40 * 100
+
+
+def test_nested_get_access_is_counted(tmp_path: Path) -> None:
+    root = tmp_path / "get-access"
+    prepare(root, 100, dense=False)
+    _, catalog_tables = read_catalog(root / "catalog")
+    accesses = [0]
+    events = [CountingRow(row, accesses) for row in catalog_tables["events"].to_dicts()]
+    for event in events:
+        for other in events:
+            _ = event.get("family_id"), other.get("family_id")
+    assert accesses[0] == 2 * 100 * 100
 
 
 def test_materialized_event_rescan_exceeds_access_bound(tmp_path: Path) -> None:
