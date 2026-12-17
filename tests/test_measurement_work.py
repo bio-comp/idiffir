@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import overload
+from typing import SupportsIndex, overload
 from unittest.mock import patch
 
 import polars as pl
@@ -108,6 +109,122 @@ def count_iter_rows() -> Iterator[RowCounts]:
             counts.accesses = accesses[0]
 
 
+@dataclass
+class WorkCounters:
+    materialized: Counter[str] = field(default_factory=Counter)
+    visits: Counter[str] = field(default_factory=Counter)
+    accesses: Counter[str] = field(default_factory=Counter)
+
+    def snapshot(self) -> dict[str, dict[str, int]]:
+        return {
+            "materialized": dict(self.materialized),
+            "visits": dict(self.visits),
+            "accesses": dict(self.accesses),
+        }
+
+
+class TrackedRow(dict[str, object]):
+    def __init__(self, row: dict[str, object], counters: WorkCounters, population: str) -> None:
+        super().__init__(row)
+        self._counters = counters
+        self._population = population
+
+    def __getitem__(self, key: str) -> object:
+        self._counters.accesses[self._population] += 1
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: object = None) -> object:
+        self._counters.accesses[self._population] += 1
+        return super().get(key, default)
+
+
+class TrackedList(list[Row]):
+    def __init__(
+        self,
+        rows: list[Row],
+        counters: WorkCounters,
+        population: str,
+    ) -> None:
+        super().__init__(rows)
+        self._counters = counters
+        self._population = population
+
+    @classmethod
+    def wrap(
+        cls,
+        rows: Sequence[dict[str, object]],
+        counters: WorkCounters,
+        population: str,
+    ) -> TrackedList:
+        return cls(
+            [TrackedRow(row, counters, population) for row in rows],
+            counters,
+            population,
+        )
+
+    def __iter__(self) -> Iterator[Row]:
+        for row in super().__iter__():
+            self._counters.visits[self._population] += 1
+            yield row
+
+    @overload
+    def __getitem__(self, index: SupportsIndex) -> Row: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[Row]: ...
+
+    def __getitem__(self, index: SupportsIndex | slice) -> Row | list[Row]:
+        if isinstance(index, slice):
+            values = super().__getitem__(index)
+            self._counters.visits[self._population] += len(values)
+            return TrackedList(values, self._counters, self._population)
+        self._counters.visits[self._population] += 1
+        return super().__getitem__(index)
+
+
+def _population(frame: pl.DataFrame) -> str:
+    columns = set(frame.columns)
+    if {"event_id", "family_id", "annotated"} <= columns:
+        return "events"
+    if {"family_id", "channel_mask_counts"} <= columns:
+        return "evidence"
+    if {"event_id", "attribution_status"} <= columns:
+        return "assessments"
+    return "other"
+
+
+@contextmanager
+def work_counts() -> Iterator[WorkCounters]:
+    counters = WorkCounters()
+    original_rows = pl.DataFrame.iter_rows
+    original_dicts = pl.DataFrame.to_dicts
+
+    def counted_rows(frame: pl.DataFrame, *, named: bool = False) -> Iterator[object]:
+        population = _population(frame)
+        if named:
+            for row in original_rows(frame, named=True):
+                counters.materialized[population] += 1
+                yield TrackedRow(row, counters, population)
+        else:
+            for record in original_rows(frame):
+                counters.materialized[population] += 1
+                yield record
+
+    def counted_dicts(frame: pl.DataFrame) -> list[TrackedRow]:
+        population = _population(frame)
+        rows = []
+        for row in original_dicts(frame):
+            counters.materialized[population] += 1
+            rows.append(TrackedRow(row, counters, population))
+        return rows
+
+    with (
+        patch.object(pl.DataFrame, "iter_rows", counted_rows),
+        patch.object(pl.DataFrame, "to_dicts", counted_dicts),
+    ):
+        yield counters
+
+
 @pytest.mark.parametrize("events", [10, 100, 1000])
 def test_fixed_density_family_and_event_work_is_linear(tmp_path: Path, events: int) -> None:
     root = tmp_path / str(events)
@@ -157,26 +274,36 @@ def test_fixed_density_family_and_event_work_is_linear(tmp_path: Path, events: i
     evidence = measurement_tables["evidence"].to_dicts()
     assessments = measurement_tables["assessments"].to_dicts()
 
-    with count_iter_rows() as build_events:
-        producer._assessments(catalog_tables, evidence)
-    assert build_events.calls <= 2
-    assert build_events.rows <= 2 * events
+    with work_counts() as build:
+        producer._assessments(catalog_tables, TrackedList.wrap(evidence, build, "evidence"))
+    build_snapshot = build.snapshot()
+    assert build.materialized["events"] <= 3 * events
+    assert build.visits["events"] <= 6 * events
+    assert build.accesses["events"] <= 40 * events
+    assert build.visits["evidence"] <= 8 * events
+    assert build.accesses["evidence"] <= 20 * events
 
-    with count_iter_rows() as read_events:
-        verifier._verify_assessments(catalog_tables, evidence, assessments)
-    assert read_events.calls <= 3
-    assert read_events.rows <= 3 * events
-    assert build_events.accesses <= 40 * events
-    assert read_events.accesses <= 40 * events
+    with work_counts() as read:
+        verifier._verify_assessments(
+            catalog_tables,
+            TrackedList.wrap(evidence, read, "evidence"),
+            TrackedList.wrap(assessments, read, "assessments"),
+        )
+    read_snapshot = read.snapshot()
+    assert read.materialized["events"] <= 4 * events
+    assert read.visits["events"] <= 8 * events
+    assert read.accesses["events"] <= 40 * events
+    assert read.visits["evidence"] <= 8 * events
+    assert read.accesses["evidence"] <= 20 * events
+    assert read.visits["assessments"] <= 8 * events
+    assert read.accesses["assessments"] <= 60 * events
     print(
         "MEASUREMENT_WORK",
         events,
         {
             "family_entries": visits[0],
-            "build_event_rows": build_events.rows,
-            "verify_event_rows": read_events.rows,
-            "build_iter_calls": build_events.calls,
-            "verify_iter_calls": read_events.calls,
+            "build": build_snapshot,
+            "verify": read_snapshot,
         },
     )
 
