@@ -116,6 +116,11 @@ class TrackedList(list[Row]):
             self._counters.visits[self._population] += 1
             yield row
 
+    def __reversed__(self) -> Iterator[Row]:
+        for row in super().__reversed__():
+            self._counters.visits[self._population] += 1
+            yield row
+
     @overload
     def __getitem__(self, index: SupportsIndex) -> Row: ...
 
@@ -408,7 +413,17 @@ def _replacement(phase: Phase, mode: str) -> object:
                 + "    for _ in range(source.height):\n        len(source.to_dicts())\n"
                 + key
             )
-        elif mode in ("cache", "iteration", "index", "slice", "slice-reuse", "bracket", "get"):
+        elif mode in (
+            "cache",
+            "iteration",
+            "index",
+            "slice",
+            "slice-reuse",
+            "reverse",
+            "reverse-slice",
+            "bracket",
+            "get",
+        ):
             replacement = prefix + "    cached = source.to_dicts()\n"
             body = {
                 "cache": "",
@@ -422,6 +437,14 @@ def _replacement(phase: Phase, mode: str) -> object:
                     "    copied = cached[:]\n"
                     "    for _ in range(len(cached)):\n"
                     "        sum(1 for row in copied)\n"
+                ),
+                "reverse": (
+                    "    for _ in range(len(cached)):\n        sum(1 for row in reversed(cached))\n"
+                ),
+                "reverse-slice": (
+                    "    copied = cached[:]\n"
+                    "    for _ in range(len(cached)):\n"
+                    "        sum(1 for row in reversed(copied))\n"
                 ),
                 "bracket": (
                     "    for _ in range(len(cached)):\n"
@@ -438,6 +461,8 @@ def _replacement(phase: Phase, mode: str) -> object:
         else:
             body = {
                 "evidence-slice": "len(evidence[:])",
+                "evidence-reverse": "sum(1 for row in reversed(evidence))",
+                "assessment-reverse": "sum(1 for row in reversed(assessments))",
                 "assessment-slice": "len(assessments[:])",
                 "assessment-iteration": "sum(1 for row in assessments)",
                 "assessment-get": 'sum(row.get("event_id") is not None for row in assessments)',
@@ -542,11 +567,11 @@ def test_event_scan_budgets(tmp_path: Path, phase: Phase, mode: str) -> None:
 
 @pytest.mark.parametrize(
     ("phase", "events", "mode"),
-    [("build", 10, "iteration"), ("build", 1000, "iteration")]
+    [("build", events, mode) for events in (10, 1000) for mode in ("iteration", "reverse")]
     + [
         (phase, 100, mode)
         for phase in ("build", "verify")
-        for mode in ("iteration", "index", "slice", "slice-reuse")
+        for mode in ("iteration", "index", "slice", "slice-reuse", "reverse", "reverse-slice")
     ],
 )
 def test_pass_preserving_event_reuse(tmp_path: Path, phase: Phase, events: int, mode: str) -> None:
@@ -554,7 +579,8 @@ def test_pass_preserving_event_reuse(tmp_path: Path, phase: Phase, events: int, 
     # additionally copies E members once. Materialization and keys stay identical.
     limit = (6 if phase == "build" else 8) * events
     extra = events * events
-    actual = events + extra + (events if mode == "slice-reuse" else 0)
+    copied = events if mode in ("slice-reuse", "reverse-slice") else 0
+    actual = events + extra + copied
     root = tmp_path / "reuse"
     baseline, error = _challenge(root, events, phase, mode, (phase, "visits.events", actual, limit))
     module = producer if phase == "build" else verifier
@@ -564,13 +590,32 @@ def test_pass_preserving_event_reuse(tmp_path: Path, phase: Phase, events: int, 
     normal = baseline.build if phase == "build" else baseline.verify
     positive = cached.build if phase == "build" else cached.verify
     assert positive.visits["events"] == events
-    assert error.counts.visits["events"] - positive.visits["events"] == extra + (
-        events if mode == "slice-reuse" else 0
-    )
+    assert error.counts.visits == positive.visits + Counter(events=extra + copied)
     assert error.counts.materialized == positive.materialized == normal.materialized
     assert error.counts.calls == positive.calls == normal.calls
     assert error.counts.accesses == positive.accesses == normal.accesses
-    print("REUSE_DELTA", phase, events, mode, extra, "copy", events if mode == "slice-reuse" else 0)
+    print("REUSE_DELTA", phase, events, mode, extra, "copy", copied)
+
+
+@pytest.mark.parametrize(
+    ("phase", "population", "mode"),
+    [
+        ("build", "evidence", "evidence-reverse"),
+        ("verify", "evidence", "evidence-reverse"),
+        ("verify", "assessments", "assessment-reverse"),
+    ],
+)
+def test_reverse_real_input_reuse(tmp_path: Path, phase: Phase, population: str, mode: str) -> None:
+    base, error = _challenge(
+        tmp_path / "reverse-input", 100, phase, mode, (phase, f"visits.{population}", 20200, 800)
+    )
+    normal = base.build if phase == "build" else base.verify
+    extra = 100 * base.tables[population].height
+    assert extra == 20000
+    assert error.counts.visits == normal.visits + Counter({population: extra})
+    assert error.counts.calls == normal.calls
+    assert error.counts.materialized == normal.materialized
+    assert error.counts.accesses == normal.accesses
 
 
 @pytest.mark.parametrize(
@@ -607,7 +652,11 @@ def test_instrumentation_restored_on_forced_failure(tmp_path: Path) -> None:
     methods = (pl.DataFrame.iter_rows, pl.DataFrame.to_dicts)
     production = (producer._assessments, verifier._verify_assessments, scan._sweep_contig)
     with pytest.raises(RuntimeError, match="forced work failure"):
-        with work_counts():
+        with work_counts() as counts:
+            rows = TrackedList.wrap([{"event_id": "a"}, {"event_id": "b"}], counts, "events")
+            backward = reversed(rows)
+            assert next(backward)["event_id"] == "b"
+            assert counts.visits["events"] == 1
             raise RuntimeError("forced work failure")
     assert (pl.DataFrame.iter_rows, pl.DataFrame.to_dicts) == methods
     root = tmp_path / "forced"
@@ -678,3 +727,58 @@ def test_exact_streaming_and_real_input_counter_deltas() -> None:
             assert counts.accesses[population] == 4
             assert counts.materialized[population] == counts.calls[population] == 0
     assert raw == [{"family_id": "f"}, {"family_id": "g"}, {"family_id": "h"}]
+
+
+@pytest.mark.parametrize("population", ["events", "evidence", "assessments"])
+def test_reverse_iteration_is_lazy_and_counts_each_yield(population: str) -> None:
+    raw: list[Row] = [{"event_id": "a"}, {"event_id": "b"}, {"event_id": "c"}]
+    with work_counts() as counts:
+        if population == "events":
+            rows = pl.DataFrame(
+                {
+                    "event_id": ["a", "b", "c"],
+                    "family_id": ["a", "b", "c"],
+                    "annotated": [False, False, False],
+                }
+            ).to_dicts()
+        else:
+            rows = TrackedList.wrap(raw, counts, population)
+        first, middle, last = rows[0], rows[1], rows[2]
+        assert counts.visits[population] == 3
+        before = counts.snapshot()
+        assert before["calls"] == ({"events": 1} if population == "events" else {})
+        assert before["materialized"] == ({"events": 3} if population == "events" else {})
+        assert before["accesses"] == {}
+
+        backward = reversed(rows)
+        assert counts.snapshot() == before
+        assert next(backward) is last
+        assert counts.visits[population] == 4
+        assert next(backward) is middle
+        assert counts.visits[population] == 5
+        assert next(backward) is first
+        assert counts.visits[population] == 6
+        with pytest.raises(StopIteration):
+            next(backward)
+        assert list(backward) == []
+        assert counts.visits[population] == 6
+
+        portion = rows[::2]
+        assert counts.visits[population] == 8
+        backward_slice = reversed(portion)
+        assert counts.visits[population] == 8
+        assert next(backward_slice) is last
+        assert counts.visits[population] == 9
+        assert next(backward_slice) is first
+        assert counts.visits[population] == 10
+        with pytest.raises(StopIteration):
+            next(backward_slice)
+        assert list(reversed(rows[:0])) == []
+        assert counts.visits[population] == 10
+        assert last["event_id"] == "c"
+        assert counts.snapshot() == {
+            "calls": before["calls"],
+            "materialized": before["materialized"],
+            "visits": {population: 10},
+            "accesses": {population: 1},
+        }
