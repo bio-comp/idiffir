@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import polars as pl
 
+from iDiffIR.measurement_contract import Row
 from tests.test_measurement_r1_reader import _assert_rejected_api_and_cli, _reseal, _table
 from tests.test_measurement_r3_geometry import _case
 
 
-def _mutate(output: Path, updates: dict[str, Any]) -> None:
+def _mutate(output: Path, updates: Row) -> None:
     evidence = _table(output, "evidence").to_dicts()[0]
-    family = evidence["family_id"]
+    family: object = evidence["family_id"]
+    assert isinstance(family, str)
     evidence.update(updates)
     assessments = _table(output, "assessments").to_dicts()
     for assessment in assessments:

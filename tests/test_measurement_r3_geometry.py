@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import polars as pl
 import pytest
 
 from iDiffIR import measurement_scan as scan
 from iDiffIR.measurement_bundle import read_measurements
-from iDiffIR.measurement_contract import MeasurementPlan
+from iDiffIR.measurement_contract import MeasurementPlan, Row
 from tests.helpers.measurement_fixtures import measurement_plan, write_bam
 from tests.test_measurement_contract import _build, _custom_catalog
 from tests.test_measurement_r1_reader import _assert_rejected_api_and_cli, _reseal, _table
@@ -22,7 +21,7 @@ def _case(
     records: list[tuple[str, int, str]],
     *,
     minimum: int = 1,
-) -> tuple[Path, dict[str, Any]]:
+) -> tuple[Path, Row]:
     root.mkdir(parents=True)
     catalog, catalog_id = _custom_catalog(root, discovery_rows=discovery)
     plan = measurement_plan(root, catalog_id)
@@ -34,7 +33,7 @@ def _case(
     return output, tables["evidence"].to_dicts()[0]
 
 
-def _rewrite(output: Path, updates: dict[str, Any]) -> None:
+def _rewrite(output: Path, updates: Row) -> None:
     evidence = _table(output, "evidence").to_dicts()[0]
     evidence.update(updates)
     assessment = _table(output, "assessments").to_dicts()[0]

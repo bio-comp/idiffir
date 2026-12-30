@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import NotRequired, TypedDict
 
 import polars as pl
 import pytest
 
 from iDiffIR.discovery_contract import canonical_hash
 from iDiffIR.measurement_bundle import read_measurements
-from iDiffIR.measurement_contract import MeasurementManifest
+from iDiffIR.measurement_contract import MeasurementManifest, Row
 from tests.helpers.measurement_fixtures import frozen_catalog, measurement_plan
 from tests.test_measurement_contract import _build
 from tests.test_measurement_evidence import _records_bam
@@ -24,14 +24,22 @@ from tests.test_measurement_r1_reader import (
 )
 
 
+class RecordFixture(TypedDict):
+    name: str
+    start: int
+    cigar: str
+    mapq: NotRequired[int]
+    flag: NotRequired[int]
+
+
 def _measure_records(
-    root: Path, records: list[dict[str, Any]], name: str
+    root: Path, records: list[RecordFixture], name: str
 ) -> tuple[Path, MeasurementManifest]:
     case = root / name
     case.mkdir(parents=True)
     catalog, catalog_id = frozen_catalog(case)
     plan = measurement_plan(case, catalog_id)
-    plan["samples"] = [_records_bam(case, records)]
+    plan["samples"] = [_records_bam(case, [dict(record) for record in records])]
     return _build(case, catalog, catalog_id, plan, name)
 
 
@@ -83,19 +91,21 @@ def test_invalid_internal_clipping_and_zero_length_operations(
 
 
 def test_malformed_record_is_validated_before_eligibility(tmp_path: Path) -> None:
-    for name, record in (
+    cases: tuple[tuple[str, RecordFixture], ...] = (
         ("low", {"name": "low", "start": 92, "cigar": "5M0D5M", "mapq": 5}),
         ("dup", {"name": "dup", "start": 92, "cigar": "18M1S18M", "flag": 1024}),
-    ):
+    )
+    for name, record in cases:
         with pytest.raises(ValueError, match="CIGAR|operation|clipping"):
             _measure_records(tmp_path, [record], name)
 
 
 def test_valid_excluded_records_only_contribute_exclusions(tmp_path: Path) -> None:
-    for name, record, reason in (
+    cases: tuple[tuple[str, RecordFixture, str], ...] = (
         ("low", {"name": "low", "start": 92, "cigar": "36M", "mapq": 5}, "mapping_quality"),
         ("dup", {"name": "dup", "start": 92, "cigar": "36M", "flag": 1024}, "duplicate"),
-    ):
+    )
+    for name, record, reason in cases:
         output, _ = _measure_records(tmp_path, [record], name)
         _, tables = read_measurements(output)
         (audit,) = tables["audit"].to_dicts()
@@ -110,14 +120,14 @@ def _alpha_bundle(base: Path) -> Path:
     return output
 
 
-def _alpha_rows(output: Path) -> tuple[Path, dict[str, Any], dict[str, Any]]:
-    evidence = next(
+def _alpha_rows(output: Path) -> tuple[Path, Row, Row]:
+    evidence: Row = next(
         row for row in _table(output, "evidence").to_dicts() if row["contig"] == "alpha"
     )
-    assessment = next(
-        row
-        for row in _table(output, "assessments").to_dicts()
-        if row["family_id"] == evidence["family_id"]
+    family = evidence["family_id"]
+    assert isinstance(family, str)
+    assessment: Row = next(
+        row for row in _table(output, "assessments").to_dicts() if row["family_id"] == family
     )
     return output, evidence, assessment
 
@@ -127,7 +137,9 @@ def test_impossible_left_and_right_crossing_sufficiency(tmp_path: Path) -> None:
         base = tmp_path / name
         output = _alpha_bundle(base)
         output, evidence, assessment = _alpha_rows(output)
-        updates = {
+        event_id = assessment["event_id"]
+        assert isinstance(event_id, str)
+        updates: Row = {
             "channel_mask_counts": f"[[{mask},1]]",
             field: 1,
             "either_crossing": 1,
@@ -149,7 +161,7 @@ def test_impossible_left_and_right_crossing_sufficiency(tmp_path: Path) -> None:
             ),
             "assessments": pl.DataFrame(
                 [
-                    assessment if row["event_id"] == assessment["event_id"] else row
+                    assessment if row["event_id"] == event_id else row
                     for row in _table(output, "assessments").to_dicts()
                 ],
                 schema=_table(output, "assessments").schema,
