@@ -37,6 +37,7 @@ dependencies = [
 
 [project.scripts]
 idiffir-discover = "scripts.discover:main"
+idiffir-measure = "scripts.measure:main"
 "idiffir.py" = "scripts.idiffir:main"
 "getDepths.py" = "scripts.getDepths:main"
 "convertSam.py" = "scripts.convertSam:main"
