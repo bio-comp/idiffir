@@ -225,13 +225,13 @@ def _template_score(
     # For single-mask contrast against complement reference: t_j is hits in target, e_j in reference.  # noqa: E501
     # ref_template None means use complement encoded as separate key 'ref::<template>'.
     # In this module we pass explicit t/e via unit hits dict keys.
-    per: dict[Key, Fraction] = {}
+    raw: dict[Key, tuple[Fraction, Fraction]] = {}
     total_t = 0
     total_e = 0
     for u in units:
         t = u.hits[template]
         e = u.hits[ref_template] if ref_template is not None else u.hits[f"__ref__{template}"]
-        per[u.key] = (Fraction(t, 1), Fraction(e, 1))
+        raw[u.key] = (Fraction(t, 1), Fraction(e, 1))
         total_t += t
         total_e += e
     if total_t <= 0 or total_e <= 0:
@@ -240,9 +240,9 @@ def _template_score(
             template=template,
             total_t=total_t,
             total_e=total_e,
-            per_unit={k: Fraction(0) for k, _ in per.items()},
+            per_unit={k: Fraction(0) for k in raw},
         )
-    norm = {k: (te[0] / total_t - te[1] / total_e) for k, te in per.items()}
+    norm = {k: (te[0] / total_t - te[1] / total_e) for k, te in raw.items()}
     return TemplateScore(template=template, total_t=total_t, total_e=total_e, per_unit=norm)
 
 
@@ -464,13 +464,17 @@ def test_eight_unit_joint_scan_calibration_and_controls() -> None:
         )
     assert len(full_table) == 70
     # verify the four extreme assignments are exactly the two complements per template
-    extreme = [row["assignment"] for row in full_table if Fraction(row["scan_sq"]) >= obs_scan]
-    assert sorted(extreme) == sorted(
+    extreme: list[list[tuple[str, str]]] = [
+        row["assignment"]  # type: ignore[misc]
+        for row in full_table
+        if Fraction(str(row["scan_sq"])) >= obs_scan
+    ]
+    assert sorted([tuple(x) for x in extreme]) == sorted(
         [
-            [("L", "u0"), ("L", "u1"), ("L", "u2"), ("L", "u3")],
-            [("L", "u4"), ("L", "u5"), ("L", "u6"), ("L", "u7")],
-            [("L", "u0"), ("L", "u1"), ("L", "u2"), ("L", "u4")],
-            [("L", "u3"), ("L", "u5"), ("L", "u6"), ("L", "u7")],
+            (("L", "u0"), ("L", "u1"), ("L", "u2"), ("L", "u3")),
+            (("L", "u4"), ("L", "u5"), ("L", "u6"), ("L", "u7")),
+            (("L", "u0"), ("L", "u1"), ("L", "u2"), ("L", "u4")),
+            (("L", "u3"), ("L", "u5"), ("L", "u6"), ("L", "u7")),
         ]
     )
 
@@ -483,27 +487,26 @@ def _bank_template_scores(bank: BankFixture) -> dict[str, TemplateScore]:
     # This is fixed before labels and shared across templates (reference is fixed).
     scores: dict[str, TemplateScore] = {}
     for w in bank.windows:
-        per: dict[Key, Fraction] = {}
+        raw: dict[Key, tuple[Fraction, Fraction]] = {}
         total_t = 0
         total_e = 0
         for u in bank.units:
             t = u.hits[w.template_id]
             e = u.ref_union
-            per[u.key] = (Fraction(t, 1), Fraction(e, 1))
+            raw[u.key] = (Fraction(t, 1), Fraction(e, 1))
             total_t += t
             total_e += e
         if total_t <= 0 or total_e <= 0:
             scores[w.template_id] = TemplateScore(
-                w.template_id, total_t, total_e, {k: Fraction(0) for k in per}
+                w.template_id, total_t, total_e, {k: Fraction(0) for k in raw}
             )
         else:
             scores[w.template_id] = TemplateScore(
                 w.template_id,
                 total_t,
                 total_e,
-                {k: (te[0] / total_t - te[1] / total_e) for k, te in per.items()},
+                {k: (te[0] / total_t - te[1] / total_e) for k, te in raw.items()},
             )
-        # store raw for untestable marking
     return scores
 
 
@@ -741,13 +744,13 @@ def test_bank_construction_joint_scan_and_controls(bank_case: BankFixture) -> No
     # ordinary finite scan
     scan_obs, scan_obs_id = _scan_stat_for_assignment(case, ts, obs)
     assert scan_obs is not None
-    scan_vals = []
+    scan_vals: list[Fraction] = []
     scan_ids = []
     for a in assignments:
         v, tid = _scan_stat_for_assignment(case, ts, a)
+        assert v is not None
         scan_vals.append(v)
         scan_ids.append(tid)
-    assert None not in scan_vals
     scan_tail = Fraction(sum(1 for v in scan_vals if v >= scan_obs), len(assignments))
 
     # scale-balanced alternative
@@ -757,12 +760,12 @@ def test_bank_construction_joint_scan_and_controls(bank_case: BankFixture) -> No
 
     # segmentation control
     seg_obs, seg_obs_c = _segmentation_stat(case, ts, obs)
-    seg_vals = []
+    seg_vals: list[Fraction] = []
     for a in assignments:
         v, _ = _segmentation_stat(case, ts, a)
+        assert v is not None
         seg_vals.append(v)
     # calibrate over assignments where defined (all should be defined here)
-    assert None not in seg_vals
     assert seg_obs is not None
     seg_tail = Fraction(sum(1 for v in seg_vals if v >= seg_obs), len(assignments))
 
