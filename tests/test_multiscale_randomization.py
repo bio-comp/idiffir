@@ -2371,23 +2371,54 @@ def _one_sided_rank(null: Sequence[Fraction], observed: Fraction) -> tuple[Fract
     )
 
 
-def _partial_null_law(
+type ComponentEffects = tuple[Fraction, Fraction, Fraction]
+type DirectionalPValues = tuple[
+    Fraction, Fraction, Fraction, Fraction, Fraction, Fraction, Fraction
+]
+
+
+@dataclass(frozen=True)
+class DirectionalOrbit:
+    selected: int
+    observations: tuple[FictionalObservation, ...]
+    effect: ComponentEffects
+    reference: tuple[ComponentEffects, ...]
+    ranks: tuple[int, int, int, int]
+    p_values: DirectionalPValues
+
+
+def _observable_directional_orbit(
+    rows: tuple[FictionalObservation, ...], selected: int
+) -> DirectionalOrbit:
+    """Hold observed counts/exposures fixed and relabel one whole cluster B."""
+    effect = _component_effect(rows, selected)
+    reference = tuple(_component_effect(rows, j) for j in range(len(rows)))
+    left_reference = tuple(e[0] for e in reference)
+    right_reference = tuple(e[1] for e in reference)
+    lp, ln = _one_sided_rank(left_reference, effect[0])
+    rp, rn = _one_sided_rank(right_reference, effect[1])
+    pos, neg, both = _directional_conjunction(lp, rp, ln, rn)
+    n = len(reference)
+    ranks = (int(lp * n), int(rp * n), int(ln * n), int(rn * n))
+    return DirectionalOrbit(
+        selected, rows, effect, reference, ranks, (lp, rp, ln, rn, pos, neg, both)
+    )
+
+
+def _partial_null_orbits(
     null_side: Literal["left", "right"], change_sign: Literal[-1, 1]
-) -> list[tuple[Fraction, Fraction, Fraction, Fraction, Fraction, Fraction, Fraction]]:
-    # Four fictional exchangeable clusters, exactly one assigned B uniformly;
-    # depth normalized by fixed channel exposure of two bases. The body and true
-    # null flank have identical potential outcomes under A and B for each unit.
+) -> list[DirectionalOrbit]:
+    # Fictional potential-outcome schedule: four clusters, one B uniformly.
+    # Body and the true-null flank are invariant to assignment for each unit.
     baseline = tuple(
         FictionalObservation(20, left, right, 2, 2, 2)
         for left, right in [(8, 8), (10, 10), (12, 12), (14, 14)]
     )
-    # Independent sharp-null reference uses fixed baseline potential outcomes,
-    # not the changed treated observations. The selected B changes only one
-    # flank by 8 counts; body itself is unchanged.
-    reference = [_component_effect(baseline, i) for i in range(4)]
-    left_null = [x[0] for x in reference]
-    right_null = [x[1] for x in reference]
-    law: list[tuple[Fraction, Fraction, Fraction, Fraction, Fraction, Fraction, Fraction]] = []
+    # Baseline potential outcomes establish truth and invariance only. They
+    # must not enter the operational rank calculation for the changing flank.
+    baseline_reference = tuple(_component_effect(baseline, i) for i in range(4))
+    law: list[DirectionalOrbit] = []
+    true_component = 0 if null_side == "left" else 1
     for i, row in enumerate(baseline):
         # Positive relative change means the changed flank decreases.
         change = -change_sign * 8
@@ -2400,20 +2431,119 @@ def _partial_null_law(
             row.right_exposure,
         )
         observed = tuple(treated if j == i else r for j, r in enumerate(baseline))
-        left_effect, right_effect, pooled = _component_effect(observed, i)
-        # Sharp invariance of null component across interventions.
-        true_component = 0 if null_side == "left" else 1
-        assert (left_effect, right_effect)[true_component] == reference[i][true_component]
-        assert (left_effect, right_effect)[1 - true_component] - reference[i][
-            1 - true_component
-        ] == change_sign * 4
-        assert pooled - reference[i][2] == change_sign * 2
+        orbit = _observable_directional_orbit(observed, i)
+        # Known sharp-null component is invariant under other-flank change
+        # throughout the entire realized-data orbit, not just at the observed B.
+        assert tuple(e[true_component] for e in orbit.reference) == tuple(
+            e[true_component] for e in baseline_reference
+        )
+        assert orbit.effect[true_component] == baseline_reference[i][true_component]
+        changed_component = 1 - true_component
+        assert (
+            orbit.effect[changed_component] - baseline_reference[i][changed_component]
+            == change_sign * 4
+        )
+        assert orbit.effect[2] - baseline_reference[i][2] == change_sign * 2
         assert all(x.body == y.body for x, y in zip(observed, baseline, strict=True))
-        lp, ln = _one_sided_rank(left_null, left_effect)
-        rp, rn = _one_sided_rank(right_null, right_effect)
-        pos, neg, both = _directional_conjunction(lp, rp, ln, rn)
-        law.append((lp, rp, ln, rn, pos, neg, both))
+        law.append(orbit)
     return law
+
+
+def _partial_null_law(
+    null_side: Literal["left", "right"], change_sign: Literal[-1, 1]
+) -> list[DirectionalPValues]:
+    return [row.p_values for row in _partial_null_orbits(null_side, change_sign)]
+
+
+def _independent_directional_orbit(
+    null_side: Literal["left", "right"], change_sign: Literal[-1, 1], selected: int
+) -> DirectionalOrbit:
+    # Independent literal inputs and direct normalized contrasts. Compute the
+    # fixed-margin B-minus-A statistic as (4*q_B - sum(q))/3; neither the
+    # candidate contrast/effect, rank, conjunction nor reference is called.
+    counts = [
+        (20, 8, 8, 2, 2, 2),
+        (20, 10, 10, 2, 2, 2),
+        (20, 12, 12, 2, 2, 2),
+        (20, 14, 14, 2, 2, 2),
+    ]
+    body_hits, left_hits, right_hits, be, le, re = counts[selected]
+    counts[selected] = (
+        body_hits,
+        left_hits - 8 * change_sign if null_side == "right" else left_hits,
+        right_hits - 8 * change_sign if null_side == "left" else right_hits,
+        be,
+        le,
+        re,
+    )
+    contrasts = [
+        (
+            Fraction(body_hits, be) - Fraction(left_hits, le),
+            Fraction(body_hits, be) - Fraction(right_hits, re),
+            Fraction(body_hits, be) - Fraction(left_hits + right_hits, le + re),
+        )
+        for body_hits, left_hits, right_hits, be, le, re in counts
+    ]
+    left_total = sum(q[0] for q in contrasts)
+    right_total = sum(q[1] for q in contrasts)
+    pooled_total = sum(q[2] for q in contrasts)
+    reference = tuple(
+        (
+            (4 * contrasts[j][0] - left_total) / 3,
+            (4 * contrasts[j][1] - right_total) / 3,
+            (4 * contrasts[j][2] - pooled_total) / 3,
+        )
+        for (j,) in combinations(range(4), 1)
+    )
+    effect = reference[selected]
+    ranks = (
+        sum(e[0] >= effect[0] for e in reference),
+        sum(e[1] >= effect[1] for e in reference),
+        sum(e[0] <= effect[0] for e in reference),
+        sum(e[1] <= effect[1] for e in reference),
+    )
+    lp, rp, ln, rn = (Fraction(n, 4) for n in ranks)
+    pos = lp if lp >= rp else rp
+    neg = ln if ln >= rn else rn
+    doubled = 2 * (pos if pos <= neg else neg)
+    return DirectionalOrbit(
+        selected,
+        tuple(FictionalObservation(*row) for row in counts),
+        effect,
+        reference,
+        ranks,
+        (lp, rp, ln, rn, pos, neg, min(Fraction(1), doubled)),
+    )
+
+
+def _assert_observable_directional_orbits(
+    null_side: Literal["left", "right"],
+    change_sign: Literal[-1, 1],
+    law: list[DirectionalPValues],
+) -> None:
+    actual = _partial_null_orbits(null_side, change_sign)
+    expected = [_independent_directional_orbit(null_side, change_sign, i) for i in range(4)]
+    assert len(actual) == len(expected) == 4
+    for row, ref, p in zip(actual, expected, law, strict=True):
+        context = (null_side, change_sign, ref.selected)
+        assert (row.selected, row.observations) == (ref.selected, ref.observations), context
+        assert row.effect == ref.effect, ("observed statistic", context)
+        assert len(row.reference) == 4 and row.reference[row.selected] == row.effect, (
+            "observed assignment must belong to its own realized-data orbit",
+            context,
+        )
+        assert row.reference == ref.reference, ("component permutation reference", context)
+        assert row.ranks == ref.ranks, ("inclusive component ranks", context)
+        assert row.p_values == ref.p_values == p, ("observable component p-values", context)
+        assert all(Fraction(1, 4) <= v <= 1 for v in row.p_values[:4]), context
+    # Compare exact finite rejection counts for every component, conjunction
+    # and adjusted p-value, at every attainable threshold and nominal alpha.
+    thresholds = {Fraction(1, 20), Fraction(0), *(p for row in expected for p in row.p_values)}
+    for a in sorted(thresholds):
+        for column in range(7):
+            assert sum(row.p_values[column] <= a for row in actual) == sum(
+                row.p_values[column] <= a for row in expected
+            ), (null_side, change_sign, a, column)
 
 
 @pytest.mark.parametrize("null_side", ["left", "right"])
@@ -2422,6 +2552,7 @@ def test_partial_null_observation_law(
     null_side: Literal["left", "right"], change_sign: Literal[-1, 1]
 ) -> None:
     law = _partial_null_law(null_side, change_sign)
+    _assert_observable_directional_orbits(null_side, change_sign, law)
     assert len(law) == 4
     side_pos, side_neg = (0, 2) if null_side == "left" else (1, 3)
     assert Counter(row[side_pos] for row in law) == Counter(Fraction(i, 4) for i in range(1, 5))
