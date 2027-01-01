@@ -1,5 +1,4 @@
-# mypy: ignore-errors
-"""Issue #68 R2: finite multiscale randomization; test-only, not a production estimator.
+"""Issue #68 R3: finite multiscale randomization; test-only, not a production estimator.
 
 This module is a finite reference/oracle qualification only. It does not implement
 an estimator, production interface, or research-execution path.
@@ -8,12 +7,12 @@ an estimator, production interface, or research-execution path.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations, product
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NotRequired, TypedDict
 
 import pytest
 from pydantic import BaseModel, ConfigDict
@@ -21,6 +20,90 @@ from pydantic import BaseModel, ConfigDict
 type Key = tuple[str, str]
 type Assignment = frozenset[Key]
 type TemplateId = str
+type WindowKind = Literal["full", "subdivision", "half_width_shift"]
+
+
+class UntestableWindow(TypedDict):
+    template_id: str
+    reason: str
+    start: int
+    end: int
+
+
+class ScanInfo(TypedDict):
+    considered: int
+    reasons: dict[str, str]
+    scores: dict[str, Fraction]
+    ties: list[str]
+
+
+class SegInfo(TypedDict):
+    considered: int
+    reasons: dict[int, str]
+    scores: dict[int, Fraction]
+    ties: list[int]
+
+
+class ScaleInfo(TypedDict):
+    per_scale_status: dict[str, str]
+    obs_ranks: NotRequired[dict[str, int | str]]
+    defined_count: NotRequired[int]
+    combined_values: NotRequired[list[int | None]]
+    maxima: NotRequired[dict[str, Fraction | None]]
+
+
+class UnavailableJSON(TypedDict):
+    unavailable: str
+
+
+type EncodedNumber = str | UnavailableJSON
+
+
+class TemplateRow(TypedDict):
+    status: str
+    D: NotRequired[str]
+    mean: NotRequired[str]
+    variance: NotRequired[str]
+    centered: NotRequired[str]
+    std_sq: NotRequired[str | None]
+    raw_abs_contrast: NotRequired[str]
+
+
+class ScanRow(TypedDict):
+    value: EncodedNumber
+    winner: str | UnavailableJSON
+    considered: int
+
+
+class ScaleRow(TypedDict):
+    min_rank: EncodedNumber
+    tail: EncodedNumber
+    obs_ranks: dict[str, int | str] | None
+
+
+class SegRow(TypedDict):
+    value: EncodedNumber
+    split: int | UnavailableJSON
+    considered: int
+
+
+class AssignmentRow(TypedDict):
+    assignment: list[Key]
+    templates: dict[str, TemplateRow]
+    whole_interval_raw: EncodedNumber
+    scan: ScanRow
+    scale_balanced: ScaleRow
+    segmentation: SegRow
+
+
+class AssignmentTable(TypedDict):
+    n_assignments: int
+    rows: list[AssignmentRow]
+
+
+def _measured(value: EncodedNumber) -> Fraction:
+    assert isinstance(value, str), value
+    return Fraction(value)
 
 
 class Unit(BaseModel):
@@ -45,7 +128,7 @@ class WindowSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     template_id: str
-    kind: Literal["full", "subdivision", "half_width_shift"]
+    kind: WindowKind
     start: int
     end: int
     scale: int
@@ -82,7 +165,7 @@ class BankFixture(BaseModel):
     margins: dict[str, int]
     units: tuple[Unit, ...]
     windows: tuple[WindowSpec, ...]
-    untestable: tuple[dict[str, object], ...]
+    untestable: tuple[UntestableWindow, ...]
 
 
 @pytest.fixture
@@ -104,7 +187,7 @@ def build_bank(
     end: int,
     excluded: set[int],
     subdivisions: list[int],
-) -> tuple[list[WindowSpec], list[dict[str, object]]]:
+) -> tuple[list[WindowSpec], list[UntestableWindow]]:
     """Build deterministic finite bank per IDIR-MSI-001 geometry.
 
     For event [s,e), L=e-s, k in subdivisions:
@@ -116,7 +199,7 @@ def build_bank(
     Scale is effective masked support length.
     """
     length = end - start
-    raw: list[tuple[str, str, int, int, str]] = []
+    raw: list[tuple[WindowKind, str, int, int, str]] = []
     raw.append(("full", f"full:{start}-{end}", start, end, "full"))
     for k in subdivisions:
         for i in range(k):
@@ -141,7 +224,7 @@ def build_bank(
 
     seen: set[tuple[int, ...]] = set()
     kept: list[WindowSpec] = []
-    untestable: list[dict[str, object]] = []
+    untestable: list[UntestableWindow] = []
     for kind, template_id, a, b, source in raw:
         sup = _support(a, b, excluded)
         if len(sup) == 0:
@@ -168,7 +251,7 @@ def build_bank(
         kept.append(
             WindowSpec(
                 template_id=template_id,
-                kind=kind,  # type: ignore[arg-type]
+                kind=kind,
                 start=a,
                 end=b,
                 scale=len(sup),
@@ -176,6 +259,12 @@ def build_bank(
             )
         )
     return kept, untestable
+
+
+def _individual_flank_hits(
+    positions: set[int], left: set[int], right: set[int]
+) -> tuple[int, int, int]:
+    return len(positions & left), len(positions & right), len(positions & (left | right))
 
 
 def project_hits(
@@ -250,15 +339,16 @@ class RankResult:
 
 
 def _empirical_moments(
-    per_unit: dict[Key, Fraction | None],
+    per_unit: Mapping[Key, Fraction | None],
     assignments: Sequence[Assignment],
 ) -> tuple[list[Fraction] | None, Fraction | None, Fraction | None]:
     """Empirical exact moments over the complete assignment enumeration."""
-    if any(v is None for v in per_unit.values()):
-        return None, None, None
-    vals: list[Fraction] = []
-    for a in assignments:
-        vals.append(sum((per_unit[k] for k in a if per_unit[k] is not None), Fraction(0)))
+    per: dict[Key, Fraction] = {}
+    for key, value in per_unit.items():
+        if value is None:
+            return None, None, None
+        per[key] = value
+    vals = [sum((per[k] for k in a), Fraction(0)) for a in assignments]
     n = len(vals)
     mu = sum(vals, Fraction(0)) / Fraction(n, 1)
     var = sum(((v - mu) ** 2 for v in vals), Fraction(0)) / Fraction(n, 1)
@@ -425,13 +515,14 @@ def _template_assignment_values(
 
 def _scan_for_assignment(
     oracle: BankOracle, a: Assignment
-) -> tuple[Fraction | Unavailable, str | Unavailable, dict[str, object]]:
+) -> tuple[Fraction | Unavailable, str | Unavailable, ScanInfo]:
     """Ordinary finite scan: max squared centered standardized contrast over valid templates."""
     idx = oracle.assignments.index(a)
     best_val: Fraction | None = None
     best_id: str | None = None
     considered = 0
     reasons: dict[str, str] = {}
+    scores: dict[str, Fraction] = {}
     for tid in oracle.template_order:
         vals, mu, var, status = _template_assignment_values(oracle, tid)
         reasons[tid] = status
@@ -440,6 +531,7 @@ def _scan_for_assignment(
         assert vals is not None and mu is not None and var is not None
         considered += 1
         score = ((vals[idx] - mu) * (vals[idx] - mu)) / var
+        scores[tid] = score
         # deterministic tie: keep first encountered in bank order? or max only.
         # tie does not occur in this fixture; but be explicit.
         if best_val is None or score > best_val:
@@ -452,15 +544,24 @@ def _scan_for_assignment(
         return (
             Unavailable("all_templates_unavailable"),
             Unavailable("all_templates_unavailable"),
-            {"considered": considered, "reasons": reasons},
+            {"considered": considered, "reasons": reasons, "scores": scores, "ties": []},
         )
-    return best_val, best_id, {"considered": considered, "reasons": reasons}
+    return (
+        best_val,
+        best_id,
+        {
+            "considered": considered,
+            "reasons": reasons,
+            "scores": scores,
+            "ties": [tid for tid in oracle.template_order if scores.get(tid) == best_val],
+        },
+    )
 
 
 def _scale_balanced_for_assignment(  # noqa: C901
     oracle: BankOracle,
     a: Assignment,
-) -> tuple[Fraction | Unavailable, Fraction | Unavailable, dict[str, object]]:
+) -> tuple[Fraction | Unavailable, Fraction | Unavailable, ScaleInfo]:
     idx = oracle.assignments.index(a)
     scales: dict[int, list[str]] = {}
     for tid in oracle.template_order:
@@ -519,6 +620,7 @@ def _scale_balanced_for_assignment(  # noqa: C901
         )
 
     obs_rank_ints = {k: v for k, v in obs_ranks.items() if isinstance(v, int)}
+    encoded_ranks: dict[str, int | str] = dict(obs_rank_ints)
     combined_obs = min(obs_rank_ints.values())
 
     combined_vals: list[int | None] = []
@@ -543,7 +645,7 @@ def _scale_balanced_for_assignment(  # noqa: C901
             Unavailable("all_scales_unavailable"),
             Unavailable("all_scales_unavailable"),
             {
-                "obs_ranks": obs_rank_ints,
+                "obs_ranks": encoded_ranks,
                 "per_scale_status": per_scale_status,
             },
         )
@@ -553,7 +655,7 @@ def _scale_balanced_for_assignment(  # noqa: C901
             Unavailable("some_assignments_unavailable_for_scale_calibration"),
             Unavailable("some_assignments_unavailable_for_scale_calibration"),
             {
-                "obs_ranks": obs_rank_ints,
+                "obs_ranks": encoded_ranks,
                 "per_scale_status": per_scale_status,
                 "defined_count": len(defined),
             },
@@ -567,9 +669,10 @@ def _scale_balanced_for_assignment(  # noqa: C901
         Fraction(combined_obs, 1),
         tail,
         {
-            "obs_ranks": obs_rank_ints,
+            "obs_ranks": encoded_ranks,
             "per_scale_status": per_scale_status,
             "combined_values": combined_vals,
+            "maxima": {str(k): v[idx] for k, v in per_scale_values.items()},
         },
     )
 
@@ -577,7 +680,7 @@ def _scale_balanced_for_assignment(  # noqa: C901
 def _segmentation_for_assignment(
     oracle: BankOracle,
     a: Assignment,
-) -> tuple[Fraction | Unavailable, int | Unavailable, dict[str, object]]:
+) -> tuple[Fraction | Unavailable, int | Unavailable, SegInfo]:
     case = oracle.case
     start = case.event.start
     end = case.event.end
@@ -591,6 +694,7 @@ def _segmentation_for_assignment(
     best_c: int | None = None
     considered = 0
     reasons: dict[int, str] = {}
+    scores: dict[int, Fraction] = {}
     for c in range(start + 1, end):
         left_sup = tuple(p for p in range(start, c) if p not in mask)
         right_sup = tuple(p for p in range(c, end) if p not in mask)
@@ -633,6 +737,7 @@ def _segmentation_for_assignment(
         assert rvals is not None and rmu is not None and rvar is not None
         considered += 1
         score = ((lvals[idx] - lmu) ** 2 / lvar) + ((rvals[idx] - rmu) ** 2 / rvar)
+        scores[c] = score
         if best_val is None or score > best_val:
             best_val = score
             best_c = c
@@ -645,9 +750,20 @@ def _segmentation_for_assignment(
             {
                 "considered": considered,
                 "reasons": reasons,
+                "scores": scores,
+                "ties": [],
             },
         )
-    return best_val, best_c, {"considered": considered, "reasons": reasons}
+    return (
+        best_val,
+        best_c,
+        {
+            "considered": considered,
+            "reasons": reasons,
+            "scores": scores,
+            "ties": [c for c, score in scores.items() if score == best_val],
+        },
+    )
 
 
 # --------------------------- F01: geometry ---------------------------
@@ -692,9 +808,9 @@ def test_bank_geometry_hits_and_witnesses(bank_case: BankFixture) -> None:
     right = set(range(case.fixed_right_flank.start, case.fixed_right_flank.end))
     for u in case.units:
         pos = set(u.positions)
-        assert u.ref_left == len(pos & left)
-        assert u.ref_right == len(pos & right)
-        assert u.ref_union == len(pos & (left | right))
+        assert _individual_flank_hits(pos, left, right) == (u.ref_left, u.ref_right, u.ref_union), (
+            u.key
+        )
         projected = project_hits(pos, kept, set(case.excluded))
         assert projected == dict(u.hits)
 
@@ -718,12 +834,11 @@ def _raw_contrast_for_assignment(
     return abs(vals[idx] - mu)
 
 
-def _full_assignment_table(oracle: BankOracle) -> dict[str, object]:
-    rows: list[dict[str, object]] = []
+def _full_assignment_table(oracle: BankOracle) -> AssignmentTable:
+    rows: list[AssignmentRow] = []
     for a in oracle.assignments:
-        row: dict[str, object] = {"assignment": sorted(a)}
         # per-template
-        trows: dict[str, object] = {}
+        trows: dict[str, TemplateRow] = {}
         for tid in oracle.template_order:
             vals, mu, var, status = _template_assignment_values(oracle, tid)
             if vals is None or mu is None or var is None:
@@ -741,42 +856,52 @@ def _full_assignment_table(oracle: BankOracle) -> dict[str, object]:
                 "std_sq": str((centered * centered) / var) if var != 0 else None,
                 "raw_abs_contrast": str(abs(centered)),
             }
-        row["templates"] = trows
         # raw whole interval
         raw = _raw_contrast_for_assignment(oracle, "full:2-12", a)
-        row["whole_interval_raw"] = (
-            str(raw) if isinstance(raw, Fraction) else {"unavailable": raw.reason}
+        raw_encoded: EncodedNumber = (
+            str(raw) if isinstance(raw, Fraction) else UnavailableJSON(unavailable=raw.reason)
         )
         # scan
         scan_val, scan_id, scan_info = _scan_for_assignment(oracle, a)
-        row["scan"] = {
+        scan_row: ScanRow = {
             "value": str(scan_val)
             if isinstance(scan_val, Fraction)
-            else {"unavailable": scan_val.reason},
-            "winner": scan_id if isinstance(scan_id, str) else {"unavailable": scan_id.reason},
+            else UnavailableJSON(unavailable=scan_val.reason),
+            "winner": scan_id
+            if isinstance(scan_id, str)
+            else UnavailableJSON(unavailable=scan_id.reason),
             "considered": scan_info["considered"],
         }
         # scale balanced
         sb_rank, sb_tail, sb_info = _scale_balanced_for_assignment(oracle, a)
-        row["scale_balanced"] = {
+        scale_row: ScaleRow = {
             "min_rank": str(sb_rank)
             if isinstance(sb_rank, Fraction)
-            else {"unavailable": sb_rank.reason},
+            else UnavailableJSON(unavailable=sb_rank.reason),
             "tail": str(sb_tail)
             if isinstance(sb_tail, Fraction)
-            else {"unavailable": sb_tail.reason},
+            else UnavailableJSON(unavailable=sb_tail.reason),
             "obs_ranks": sb_info.get("obs_ranks"),
         }
         # segmentation
         seg_val, seg_c, seg_info = _segmentation_for_assignment(oracle, a)
-        row["segmentation"] = {
+        seg_row: SegRow = {
             "value": str(seg_val)
             if isinstance(seg_val, Fraction)
-            else {"unavailable": seg_val.reason},
-            "split": seg_c if isinstance(seg_c, int) else {"unavailable": seg_c.reason},
+            else UnavailableJSON(unavailable=seg_val.reason),
+            "split": seg_c if isinstance(seg_c, int) else UnavailableJSON(unavailable=seg_c.reason),
             "considered": seg_info["considered"],
         }
-        rows.append(row)
+        rows.append(
+            {
+                "assignment": sorted(a),
+                "templates": trows,
+                "whole_interval_raw": raw_encoded,
+                "scan": scan_row,
+                "scale_balanced": scale_row,
+                "segmentation": seg_row,
+            }
+        )
     return {"n_assignments": len(oracle.assignments), "rows": rows}
 
 
@@ -857,18 +982,18 @@ def test_full_assignment_indexed_oracle_table_and_procedures(bank_case: BankFixt
                 vec[i] += v
         scores_vec = []
         for i, w in enumerate(windows):
-            t = oracle.templates[w].total_target
+            target_total = oracle.templates[w].total_target
             e = oracle.templates[w].total_ref_union
-            scores_vec.append(Fraction(vec[i], t) - Fraction(vec[-1], e))
+            scores_vec.append(Fraction(vec[i], target_total) - Fraction(vec[-1], e))
         compressed[tuple(scores_vec)] += weight
     indexed: Counter[tuple[Fraction, ...]] = Counter()
     for a in oracle.assignments:
-        vec = []
+        score_vector: list[Fraction] = []
         for w in windows:
             vals, _, _, status = _template_assignment_values(oracle, w)
             assert vals is not None and status == "ok"
-            vec.append(vals[oracle.assignments.index(a)])
-        indexed[tuple(vec)] += 1
+            score_vector.append(vals[oracle.assignments.index(a)])
+        indexed[tuple(score_vector)] += 1
     assert compressed == indexed
     assert sum(compressed.values()) == 9
 
@@ -905,14 +1030,14 @@ def test_full_assignment_indexed_oracle_table_and_procedures(bank_case: BankFixt
         raw_tails.append(row["whole_interval_raw"])
         seg_tails.append(row["segmentation"]["value"])
     # compute tails independently
-    scan_vals = [Fraction(r["scan"]["value"]) for r in table["rows"]]
+    scan_vals = [_measured(r["scan"]["value"]) for r in table["rows"]]
     obs_scan = scan_vals[obs_idx]
     assert Fraction(sum(1 for v in scan_vals if v >= obs_scan), 9) == Fraction(1, 9)
 
-    raw_vals = [Fraction(r["whole_interval_raw"]) for r in table["rows"]]
+    raw_vals = [_measured(r["whole_interval_raw"]) for r in table["rows"]]
     assert Fraction(sum(1 for v in raw_vals if v >= raw_vals[obs_idx]), 9) == Fraction(1, 3)
 
-    seg_vals = [Fraction(r["segmentation"]["value"]) for r in table["rows"]]
+    seg_vals = [_measured(r["segmentation"]["value"]) for r in table["rows"]]
     assert Fraction(sum(1 for v in seg_vals if v >= seg_vals[obs_idx]), 9) == Fraction(1, 9)
 
     # scale balanced calibrated tail (min rank; extreme is <=)
@@ -925,11 +1050,15 @@ def test_full_assignment_indexed_oracle_table_and_procedures(bank_case: BankFixt
 
     # winner changes across assignments (label-dependent selection)
     scan_winners = [r["scan"]["winner"] for r in table["rows"]]
+    assert all(isinstance(w, str) for w in scan_winners)
+    scan_winners = [w for w in scan_winners if isinstance(w, str)]
     assert len(set(scan_winners)) > 1
     assert "sub8:2:4-5" in scan_winners
 
     # segmentation splits change across assignments
     seg_splits = [r["segmentation"]["split"] for r in table["rows"]]
+    assert all(isinstance(c, int) for c in seg_splits)
+    seg_splits = [c for c in seg_splits if isinstance(c, int)]
     assert len(set(seg_splits)) > 1
     assert 6 in seg_splits
 
@@ -1057,6 +1186,7 @@ def test_reasoned_unavailability_and_zero_mass_vs_zero_variance(bank_case: BankF
         ("A", "u4"): Fraction(-1, 2),
     }
     vals4, mu4, var4 = _empirical_moments(per4, as4)
+    assert vals4 is not None and mu4 is not None and var4 is not None
     assert mu4 == Fraction(0)
     assert var4 > 0
     a_zero = frozenset({("A", "u1"), ("A", "u2")})
@@ -1100,10 +1230,10 @@ def holm_step_down_frozen_family(
     rejected_valid: set[int] = set()
     active = True
     thresholds: dict[int, Fraction] = {}
-    for rank, (i, _eid, p) in enumerate(valid, start=1):
+    for rank, (i, _eid, valid_p) in enumerate(valid, start=1):
         thr = alpha / Fraction(m - rank + 1, 1)
         thresholds[i] = thr
-        if active and p <= thr:
+        if active and valid_p <= thr:
             rejected_valid.add(i)
         else:
             active = False
@@ -1138,7 +1268,7 @@ def holm_step_down_frozen_family(
 
 
 def test_holm_frozen_family_unavailable_member() -> None:
-    members = [
+    members: list[tuple[str, Fraction | Unavailable]] = [
         ("evt_a", Fraction(1, 40)),
         ("evt_b", Unavailable("zero_variance")),
         ("evt_c", Fraction(1, 3)),
@@ -1168,6 +1298,20 @@ def test_holm_frozen_family_unavailable_member() -> None:
 
     # mapping preserved
     assert [r.event_id for r in res2] == ["e1", "e2", "e3"]
+    prefix = holm_step_down_frozen_family(
+        [("first", Fraction(1, 100)), ("stop", Fraction(1, 30)), ("later", Fraction(1, 25))],
+        Fraction(1, 20),
+    )
+    assert [r.rejected for r in prefix] == [True, False, False]
+    assert prefix[2].threshold == Fraction(1, 20)
+    assert prefix[2].p_value == Fraction(1, 25)
+    tied = holm_step_down_frozen_family(
+        [("z", Fraction(1, 40)), ("a", Fraction(1, 40))], Fraction(1, 20)
+    )
+    assert [(r.event_id, r.threshold, r.rejected) for r in tied] == [
+        ("z", Fraction(1, 40), True),
+        ("a", Fraction(1, 20), True),
+    ]
 
 
 # --------------------------- F03: mixed-null + directional ---------------------------
@@ -1273,7 +1417,9 @@ def test_mixed_null_holm_cannot_repair_invalid_marginal() -> None:
     b2 = per_unit("b2", "__ref__b2")
     vals1, mu1, var1 = _empirical_moments(b1, assignments)
     vals2, mu2, var2 = _empirical_moments(b2, assignments)
-    assert vals1 and vals2 and mu1 == 0 and mu2 == 0
+    assert vals1 is not None and vals2 is not None and mu1 is not None and mu2 is not None
+    assert var1 is not None and var2 is not None
+    assert mu1 == 0 and mu2 == 0
     assert var1 == Fraction(5, 27)
     assert var2 == Fraction(5, 18)
 
@@ -1281,10 +1427,7 @@ def test_mixed_null_holm_cannot_repair_invalid_marginal() -> None:
     obs_idx = assignments.index(observed)
     obs_scan = max((vals1[obs_idx] - mu1) ** 2 / var1, (vals2[obs_idx] - mu2) ** 2 / var2)
     assert obs_scan == Fraction(27, 5)
-    scan_vals = [
-        max((vals1[i] - mu1) ** 2 / var1, (vals2[i] - mu2) ** 2 / var2)
-        for i in range(len(assignments))
-    ]
+    scan_vals = _joint_scan_values(vals1, vals2, mu1, mu2, var1, var2)
     assert Fraction(sum(1 for v in scan_vals if v >= obs_scan), 252) == Fraction(12, 252)
 
     # Conditioned true-null local block1
@@ -1302,12 +1445,22 @@ def test_mixed_null_holm_cannot_repair_invalid_marginal() -> None:
     assert promoted.count(Fraction(1, 21)) == 2
     assert all(p == Fraction(4, 21) for p in promoted if p != Fraction(1, 21))
 
+    # Distinct promotion: evaluate the same max-scan null at the local score,
+    # not at the observed global maximum.
+    local_promoted = [
+        Fraction(sum(v >= (vals1[assignments.index(a)] - mu1) ** 2 / var1 for v in scan_vals), 252)
+        for a in conditioned
+    ]
+    assert Counter(local_promoted) == {Fraction(1, 21): 2, Fraction(1): 18}
+    assert Counter(promoted) == {Fraction(1, 21): 2, Fraction(4, 21): 18}
+
     # Valid local p-values for block1 under local margin
     block1_units = tuple(u for u in units if u.library == "B1")
     block1_assignments = _stratified_assignments(block1_units, {"S": 3})
     assert len(block1_assignments) == 20
     b1_only = {u.key: b1[u.key] for u in block1_units}
     b1_vals_local, b1_mu_local, b1_var_local = _empirical_moments(b1_only, block1_assignments)
+    assert b1_vals_local is not None and b1_mu_local is not None
     assert b1_mu_local == Fraction(0)
     assert b1_var_local == Fraction(1, 5)
     b1_local_scores = [abs(v - b1_mu_local) for v in b1_vals_local]  # centered absolute contrast
@@ -1327,7 +1480,7 @@ def test_mixed_null_holm_cannot_repair_invalid_marginal() -> None:
     # under null, each rank is equally likely; observed extreme gives p=1/100.
     assert min(alt_null_p_values) == Fraction(1, 100)
     # validity under null: P(p <= alpha) <= alpha
-    for alpha in [Fraction(1, 100), Fraction(5, 100), Fraction(1, 20)]:
+    for alpha in alt_null_p_values:
         assert Fraction(sum(1 for p in alt_null_p_values if p <= alpha), 100) <= alpha
     # stipulated alternative: observed is the extreme assignment => p=1/100
     alt_observed_p = Fraction(1, 100)
@@ -1339,7 +1492,7 @@ def test_mixed_null_holm_cannot_repair_invalid_marginal() -> None:
     for p_promoted, p_valid in zip(promoted, valid, strict=False):
         # actual Holm with promoted marginal
         res_promoted = holm_step_down_frozen_family(
-            [("alt", alt_observed_p), ("b1", p_promoted)], alpha
+            [("alt_global_max", alt_observed_p), ("b1", p_promoted)], alpha
         )
         # alternative is rejected first
         assert res_promoted[0].rejected is True
@@ -1349,7 +1502,9 @@ def test_mixed_null_holm_cannot_repair_invalid_marginal() -> None:
         if res_promoted[1].rejected:
             true_null_rejections_promoted += 1
 
-        res_valid = holm_step_down_frozen_family([("alt", alt_observed_p), ("b1", p_valid)], alpha)
+        res_valid = holm_step_down_frozen_family(
+            [("alt_global_max", alt_observed_p), ("b1", p_valid)], alpha
+        )
         assert res_valid[0].rejected is True
         if res_valid[1].rejected:
             true_null_rejections_valid += 1
@@ -1359,6 +1514,27 @@ def test_mixed_null_holm_cannot_repair_invalid_marginal() -> None:
     assert true_null_rejections_valid == 0
     assert Fraction(true_null_rejections_valid, 20) == Fraction(0, 1)
 
+    # The second invalid target is evaluated in its own explicitly named family.
+    # Alternative event has a separate, fixed 100-rank null law and stipulated
+    # extreme assignment under the alternative; joint mixed law has 20 outcomes.
+    local_rejections = valid_rejections = 0
+    for invalid_p, valid_p in zip(local_promoted, valid, strict=True):
+        wrong = holm_step_down_frozen_family(
+            [("alt_local_score", alt_observed_p), ("b1", invalid_p)], alpha
+        )
+        right = holm_step_down_frozen_family(
+            [("alt_local_score", alt_observed_p), ("b1", valid_p)], alpha
+        )
+        assert wrong[0].event_id == right[0].event_id == "alt_local_score"
+        assert wrong[0].threshold == right[0].threshold == Fraction(1, 40)
+        assert wrong[0].rejected and right[0].rejected
+        assert wrong[1].threshold == right[1].threshold == Fraction(1, 20)
+        local_rejections += int(wrong[1].rejected)
+        valid_rejections += int(right[1].rejected)
+    assert local_rejections == 2 and valid_rejections == 0
+    assert sum(p <= alpha for p in local_promoted) == sum(p <= alpha for p in promoted) == 2
+    assert sum(p <= alpha for p in valid) == 0
+
     # Do not claim (1/21,1/3) rejects under actual Holm
     bad_pair = holm_step_down_frozen_family([("a", Fraction(1, 21)), ("b", Fraction(1, 3))], alpha)
     assert [r.rejected for r in bad_pair] == [False, False]
@@ -1366,11 +1542,11 @@ def test_mixed_null_holm_cannot_repair_invalid_marginal() -> None:
 
 def test_eight_unit_joint_scan_control() -> None:
     # 8 units, one stratum, margin 4. 70 assignments.
-    units = []
+    unit_list: list[Unit] = []
     t1_target = {0, 1, 2, 3}
     t2_target = {0, 1, 2, 4}
     for i in range(8):
-        units.append(
+        unit_list.append(
             Unit(
                 library="L",
                 name=f"u{i}",
@@ -1385,7 +1561,7 @@ def test_eight_unit_joint_scan_control() -> None:
                 },
             )
         )
-    units = tuple(units)
+    units = tuple(unit_list)
     margins = {"S": 4}
     assignments = _all_assignments_by_bitmask(units, margins)
     assert len(assignments) == 70
@@ -1407,6 +1583,8 @@ def test_eight_unit_joint_scan_control() -> None:
     p2 = per("t2", "__ref__t2")
     v1, mu1, var1 = _empirical_moments(p1, assignments)
     v2, mu2, var2 = _empirical_moments(p2, assignments)
+    assert v1 is not None and v2 is not None and mu1 is not None and mu2 is not None
+    assert var1 is not None and var2 is not None
     assert mu1 == 0 and mu2 == 0
     assert var1 == Fraction(1, 7)
     assert var2 == Fraction(1, 7)
@@ -1426,13 +1604,21 @@ def test_eight_unit_joint_scan_control() -> None:
     assert r1.exceeds == 2 and r1.tail == Fraction(2, 70)
 
     # joint scan
-    scan_vals = [
-        max(((v1[i] - mu1) ** 2 / var1), ((v2[i] - mu2) ** 2 / var2))
-        for i in range(len(assignments))
-    ]
+    scan_vals = _joint_scan_values(v1, v2, mu1, mu2, var1, var2)
+    _compare_joint_integer_reference(
+        units,
+        assignments,
+        v1,
+        v2,
+        scan_vals,
+        4,
+        ({0, 1, 2, 3}, {4, 5, 6, 7}),
+        ({0, 1, 2, 4}, {3, 5, 6, 7}),
+    )
     obs_scan = scan_vals[obs_i]
     assert obs_scan == Fraction(7, 1)
     assert Fraction(sum(1 for v in scan_vals if v >= obs_scan), 70) == Fraction(4, 70)
+    assert isinstance(r1.tail, Fraction)
     assert r1.tail <= Fraction(1, 20)
     assert Fraction(sum(1 for v in scan_vals if v >= obs_scan), 70) > Fraction(1, 20)
 
@@ -1443,7 +1629,7 @@ def test_eight_unit_joint_scan_control() -> None:
     bad_joint = [max(((d1 - mu1) ** 2 / var1), ((d2 - mu2) ** 2 / var2)) for d1 in v1 for d2 in v2]
     assert len(bad_joint) == 4900
     bad_tail = Fraction(sum(1 for v in bad_joint if v >= obs_scan), 4900)
-    assert bad_tail != Fraction(4, 70)
+    assert bad_tail == Fraction(276, 4900)
 
 
 def test_ten_unit_complete_null_conditioned_and_holm() -> None:
@@ -1542,14 +1728,17 @@ def test_ten_unit_complete_null_conditioned_and_holm() -> None:
     p2 = per("b2", "__ref__b2")
     v1, mu1, var1 = _empirical_moments(p1, assignments)
     v2, mu2, var2 = _empirical_moments(p2, assignments)
+    assert v1 is not None and v2 is not None and mu1 is not None and mu2 is not None
+    assert var1 is not None and var2 is not None
     assert var1 == Fraction(5, 27)
     assert var2 == Fraction(5, 18)
     obs = frozenset({("B1", "t0"), ("B1", "t1"), ("B1", "t2"), ("B2", "t0"), ("B2", "t1")})
     obs_i = assignments.index(obs)
     obs_scan = max((v1[obs_i] - mu1) ** 2 / var1, (v2[obs_i] - mu2) ** 2 / var2)
-    scan_vals = [
-        max((v1[i] - mu1) ** 2 / var1, (v2[i] - mu2) ** 2 / var2) for i in range(len(assignments))
-    ]
+    scan_vals = _joint_scan_values(v1, v2, mu1, mu2, var1, var2)
+    _compare_joint_integer_reference(
+        units, assignments, v1, v2, scan_vals, 5, ({0, 1, 2}, {3, 4, 5}), ({6, 7}, {8, 9})
+    )
     assert Fraction(sum(1 for v in scan_vals if v >= obs_scan), 252) == Fraction(12, 252)
 
     # conditioned local block1
@@ -1569,8 +1758,11 @@ def test_ten_unit_complete_null_conditioned_and_holm() -> None:
     assert len(b1_local_as) == 20
     b1_only = {u.key: p1[u.key] for u in block1_units}
     b1v, b1mu, b1var = _empirical_moments(b1_only, b1_local_as)
+    assert b1v is not None and b1mu is not None and b1var is not None
     assert b1var == Fraction(1, 5)
-    b1_obs = sum(b1_only[k] for k in frozenset({("B1", "t0"), ("B1", "t1"), ("B1", "t2")}))
+    b1_obs = sum(
+        (b1_only[k] for k in frozenset({("B1", "t0"), ("B1", "t1"), ("B1", "t2")})), Fraction(0)
+    )
     r = _rank_inclusive(b1v, b1_obs, b1mu, b1var)
     assert r.tail == Fraction(2, 20)
     # minimum attainable two-sided inclusive p is 2/20
@@ -1602,9 +1794,10 @@ def test_directional_conjunction_nonuniform_and_partial_null() -> None:
     p_r_neg = one_sided(br, obs_br, "negative")
     assert p_l_pos == Fraction(1, 20)
     assert p_r_pos == Fraction(1, 20)
-    p_positive_conjunction = max(p_l_pos, p_r_pos)
-    p_negative_conjunction = max(p_l_neg, p_r_neg)
-    p_two_dir = min(Fraction(1, 1), 2 * min(p_positive_conjunction, p_negative_conjunction))
+    p_positive_conjunction, p_negative_conjunction, p_two_dir = _directional_conjunction(
+        p_l_pos, p_r_pos, p_l_neg, p_r_neg
+    )
+    assert p_negative_conjunction == Fraction(1)
     assert p_positive_conjunction == Fraction(1, 20)
     assert p_two_dir == Fraction(1, 10)
     assert p_positive_conjunction <= Fraction(1, 20)
@@ -1629,7 +1822,13 @@ def test_directional_conjunction_nonuniform_and_partial_null() -> None:
 
     # positive rejection region under uniform null
     rej_pos = [
-        max(one_sided(bl, bl[i], "positive"), one_sided(br, br[i], "positive")) <= Fraction(1, 20)
+        _directional_conjunction(
+            one_sided(bl, bl[i], "positive"),
+            one_sided(br, br[i], "positive"),
+            one_sided(bl, bl[i], "negative"),
+            one_sided(br, br[i], "negative"),
+        )[0]
+        <= Fraction(1, 20)
         for i in range(20)
     ]
     assert rej_pos == [True] + [False] * 19
@@ -1639,87 +1838,17 @@ def test_directional_conjunction_nonuniform_and_partial_null() -> None:
     # two-direction rejection probability at 0.05 is zero in this fixture
     rej_two = []
     for i in range(20):
-        pos = max(one_sided(bl, bl[i], "positive"), one_sided(br, br[i], "positive"))
-        neg = max(one_sided(bl, bl[i], "negative"), one_sided(br, br[i], "negative"))
-        rej_two.append(min(Fraction(1, 1), 2 * min(pos, neg)) <= Fraction(1, 20))
+        _, _, two = _directional_conjunction(
+            one_sided(bl, bl[i], "positive"),
+            one_sided(br, br[i], "positive"),
+            one_sided(bl, bl[i], "negative"),
+            one_sided(br, br[i], "negative"),
+        )
+        rej_two.append(two <= Fraction(1, 20))
     assert rej_two[0] is False
     rej_prob_two = sum(p for p, r in zip(alt_p, rej_two, strict=False) if r)
     assert rej_prob_two == Fraction(0, 1)
     assert rej_prob_two != rej_prob_pos
-
-    # Partial-null joint-law control: left is null, right changes. Both directions/signs.
-    # 4 assignments, one stratum, margin 1. Left component is symmetric (null). Right is shifted.
-    left_null = [Fraction(1), Fraction(-1), Fraction(1), Fraction(-1)]
-    right_shift = [Fraction(2), Fraction(2), Fraction(-1), Fraction(-1)]
-    uniform = [Fraction(1, 4)] * 4
-    # left is a true null under uniform law: E=0 and p-values valid
-    assert sum(p * v for p, v in zip(uniform, left_null, strict=False)) == 0
-    for alpha in [Fraction(1, 4), Fraction(1, 2), Fraction(1, 1)]:
-        pvals = [Fraction(sum(1 for v in left_null if (v >= left_null[i])), 4) for i in range(4)]
-        assert Fraction(sum(1 for p in pvals if p <= alpha), 4) <= alpha
-
-    # conjunction max(pL+, pR+) and intersection-union validity when left is null
-    # compute component p-values for all assignments
-    def comp_pvals(vals: list[Fraction], side: str) -> list[Fraction]:
-        return [
-            Fraction(
-                sum(1 for v in vals if (v >= vals[i] if side == "positive" else v <= vals[i])), 4
-            )
-            for i in range(4)
-        ]
-
-    pL_pos = comp_pvals(left_null, "positive")
-    pR_pos = comp_pvals(right_shift, "positive")
-    pL_neg = comp_pvals(left_null, "negative")
-    pR_neg = comp_pvals(right_shift, "negative")
-
-    # intersection-union: for any alpha, P(max(pL,pR) <= alpha) <= P(pL <= alpha) <= alpha under left-null  # noqa: E501
-    for alpha in [Fraction(1, 4), Fraction(1, 2)]:
-        rej = [max(pL_pos[i], pR_pos[i]) <= alpha for i in range(4)]
-        left_rej = [pL_pos[i] <= alpha for i in range(4)]
-        assert all(r <= lr for r, lr in zip(rej, left_rej, strict=False))  # intersection subset
-        assert Fraction(sum(1 for r in rej if r), 4) <= Fraction(sum(1 for r in left_rej if r), 4)
-        assert Fraction(sum(1 for r in left_rej if r), 4) <= alpha
-
-    # right-null / left-changing mirror
-    left_shift = [Fraction(2), Fraction(2), Fraction(-1), Fraction(-1)]
-    right_null = [Fraction(1), Fraction(-1), Fraction(1), Fraction(-1)]
-    pL2 = comp_pvals(left_shift, "positive")
-    pR2 = comp_pvals(right_null, "positive")
-    for alpha in [Fraction(1, 4), Fraction(1, 2)]:
-        rej = [max(pL2[i], pR2[i]) <= alpha for i in range(4)]
-        right_rej = [pR2[i] <= alpha for i in range(4)]
-        assert (
-            Fraction(sum(1 for r in rej if r), 4)
-            <= Fraction(sum(1 for r in right_rej if r), 4)
-            <= alpha
-        )
-
-    # both negative direction
-    for alpha in [Fraction(1, 4), Fraction(1, 2)]:
-        rej = [max(pL_neg[i], pR_neg[i]) <= alpha for i in range(4)]
-        left_rej = [pL_neg[i] <= alpha for i in range(4)]
-        assert (
-            Fraction(sum(1 for r in rej if r), 4)
-            <= Fraction(sum(1 for r in left_rej if r), 4)
-            <= alpha
-        )
-
-    # opposing and concordant flanks
-    opposing = (Fraction(2), Fraction(-2))  # left up, right down
-    concordant = (Fraction(3), Fraction(3))
-    assert not (opposing[0] > 0 and opposing[1] > 0)
-    assert concordant[0] > 0 and concordant[1] > 0
-
-    # no absolute change but relative signal differs; descriptive only
-    # same body count, different flank distributions
-    a = {"body": 10, "left": 2, "right": 8}
-    b = {"body": 10, "left": 5, "right": 5}
-    assert a["body"] == b["body"]
-    assert (a["body"] - a["left"]) != (b["body"] - b["left"])
-    # do not claim localization/significance from this descriptive contrast alone
-    descriptive_only = {"localized": False, "reason": "no_valid_component_test"}
-    assert descriptive_only["localized"] is False
 
 
 def test_full_assignment_keyed_mapping_catches_swap(bank_case: BankFixture) -> None:
@@ -1811,17 +1940,27 @@ def test_full_assignment_keyed_mapping_catches_swap(bank_case: BankFixture) -> N
             "split": 6,
         },
     }
-    got = {}
+    got: dict[tuple[Key, ...], dict[str, str | int]] = {}
     for row in table["rows"]:
-        k = tuple(tuple(x) for x in row["assignment"])
+        k = tuple(row["assignment"])
+        raw = row["whole_interval_raw"]
+        scan_value = row["scan"]["value"]
+        winner = row["scan"]["winner"]
+        rank = row["scale_balanced"]["min_rank"]
+        tail = row["scale_balanced"]["tail"]
+        seg_value = row["segmentation"]["value"]
+        split = row["segmentation"]["split"]
+        assert isinstance(raw, str) and isinstance(scan_value, str) and isinstance(winner, str)
+        assert isinstance(rank, str) and isinstance(tail, str) and isinstance(seg_value, str)
+        assert isinstance(split, int)
         got[k] = {
-            "raw": row["whole_interval_raw"],
-            "scan": row["scan"]["value"],
-            "winner": row["scan"]["winner"],
-            "sb_rank": row["scale_balanced"]["min_rank"],
-            "sb_tail": row["scale_balanced"]["tail"],
-            "seg": row["segmentation"]["value"],
-            "split": row["segmentation"]["split"],
+            "raw": raw,
+            "scan": scan_value,
+            "winner": winner,
+            "sb_rank": rank,
+            "sb_tail": tail,
+            "seg": seg_value,
+            "split": split,
         }
     assert got == expected
 
@@ -1839,3 +1978,691 @@ def test_full_assignment_keyed_mapping_catches_swap(bank_case: BankFixture) -> N
     assert {v["winner"] for v in swapped.values()} == {v["winner"] for v in expected.values()}
     # but keyed mapping differs (this is what catches the mutant)
     assert swapped != expected
+
+
+# R3: independently derive the full finite assignment map from literal footprints.
+@dataclass(frozen=True)
+class ReferenceValues:
+    hits: dict[Key, int]
+    reference_hits: dict[Key, int]
+    values: dict[Assignment, Fraction]
+    mean: Fraction | None
+    variance: Fraction | None
+    reason: str
+
+    def squared(self, label: Assignment) -> Fraction:
+        assert self.mean is not None and self.variance is not None and self.variance > 0
+        return (self.values[label] - self.mean) ** 2 / self.variance
+
+
+def _reference_values(
+    footprints: dict[Key, set[int]],
+    target: set[int],
+    reference: set[int],
+    labels: Sequence[Assignment],
+) -> ReferenceValues:
+    # Direct selected mass, not addition of the tested per-unit score vector.
+    t = {key: len(p & target) for key, p in footprints.items()}
+    r = {key: len(p & reference) for key, p in footprints.items()}
+    T, E = sum(t.values()), sum(r.values())
+    if not T or not E:
+        reason = (
+            "zero_target_and_reference_mass"
+            if not T and not E
+            else "zero_target_mass"
+            if not T
+            else "zero_reference_mass"
+        )
+        return ReferenceValues(t, r, {}, None, None, reason)
+    values = {
+        label: Fraction(sum(t[key] for key in label), T) - Fraction(sum(r[key] for key in label), E)
+        for label in labels
+    }
+    mean = sum(values.values(), Fraction(0)) / len(labels)
+    # E[D²] − E[D]², rather than candidate's centered-squares implementation.
+    var = sum((v * v for v in values.values()), Fraction(0)) / len(labels) - mean * mean
+    return ReferenceValues(t, r, values, mean, var, "ok" if var else "zero_variance")
+
+
+def _reference_bank(case: BankFixture) -> tuple[dict[str, set[int]], list[UntestableWindow]]:
+    start, end = case.event.start, case.event.end
+    span = end - start
+    intervals = [(f"full:{start}-{end}", start, end)]
+    for divisions in case.subdivisions:
+        for shift in (Fraction(0), Fraction(1, 2)):
+            for i in range(divisions - int(shift > 0)):
+                a = start + int(Fraction(span, divisions) * (i + shift))
+                b = start + int(Fraction(span, divisions) * (i + shift + 1))
+                index = str(i) if shift == 0 else f"shift{i}"
+                intervals.append((f"sub{divisions}:{index}:{a}-{b}", a, b))
+    kept: dict[str, set[int]] = {}
+    rejected: list[UntestableWindow] = []
+    for name, a, b in intervals:
+        sup = set(range(a, b)).difference(case.excluded)
+        if not sup or sup in kept.values():
+            rejected.append(
+                {
+                    "template_id": name,
+                    "start": a,
+                    "end": b,
+                    "reason": "duplicate_support" if sup else "empty_after_mask",
+                }
+            )
+        else:
+            kept[name] = sup
+    return kept, rejected
+
+
+type RankEvidence = tuple[Fraction, Fraction, Fraction, Fraction, Fraction, int, int, Fraction]
+
+
+def _reference_rank(values: ReferenceValues, label: Assignment) -> RankEvidence:
+    assert values.mean is not None and values.variance is not None
+    d = values.values[label]
+    centered = d - values.mean
+    dist = abs(centered)
+    magnitudes = [abs(v - values.mean) for v in values.values.values()]
+    exceed = len([v for v in magnitudes if v >= dist])
+    tied = magnitudes.count(dist)
+    return (
+        d,
+        values.mean,
+        values.variance,
+        centered,
+        values.squared(label),
+        exceed,
+        tied,
+        Fraction(exceed, len(magnitudes)),
+    )
+
+
+@dataclass(frozen=True)
+class FullReference:
+    table: AssignmentTable
+    templates: dict[str, ReferenceValues]
+    labels: list[Assignment]
+    scale_scores: dict[Assignment, dict[str, Fraction]]
+    scan_scores: dict[Assignment, dict[str, Fraction]]
+    split_scores: dict[Assignment, dict[int, Fraction]]
+    covariances: dict[tuple[str, str], Fraction]
+
+
+def _independent_full_reference(case: BankFixture) -> FullReference:
+    footprints = {(unit.library, unit.name): set(unit.positions) for unit in case.units}
+    roster = {
+        h: [(u.library, u.name) for u in case.units if u.stratum == h] for h in sorted(case.margins)
+    }
+    labels = [
+        frozenset(k for group in choice for k in group)
+        for choice in product(*(combinations(keys, case.margins[h]) for h, keys in roster.items()))
+    ]
+    left = set(range(case.fixed_left_flank.start, case.fixed_left_flank.end))
+    right = set(range(case.fixed_right_flank.start, case.fixed_right_flank.end))
+    reference = left.union(right)
+    supports, dropped = _reference_bank(case)
+    assert dropped == list(case.untestable)
+    assert len(supports) == 19 and len(labels) == 9
+    tables = {
+        name: _reference_values(footprints, sup, reference, labels)
+        for name, sup in supports.items()
+    }
+    scan_scores = {
+        label: {
+            name: table.squared(label) for name, table in tables.items() if table.reason == "ok"
+        }
+        for label in labels
+    }
+    scales = sorted({len(s) for s in supports.values()})
+    scale_scores = {
+        label: {
+            str(scale): max(v for name, v in scores.items() if len(supports[name]) == scale)
+            for scale in scales
+        }
+        for label, scores in scan_scores.items()
+    }
+    ranks = {
+        label: {
+            scale: sum(1 for other in labels if scale_scores[other][scale] >= score)
+            for scale, score in scale_scores[label].items()
+        }
+        for label in labels
+    }
+    min_ranks = {label: min(rs.values()) for label, rs in ranks.items()}
+    split_scores: dict[Assignment, dict[int, Fraction]] = {label: {} for label in labels}
+    for c in range(case.event.start + 1, case.event.end):
+        t1 = _reference_values(
+            footprints, set(range(case.event.start, c)) - set(case.excluded), reference, labels
+        )
+        t2 = _reference_values(
+            footprints, set(range(c, case.event.end)) - set(case.excluded), reference, labels
+        )
+        if t1.reason == t2.reason == "ok":
+            for label in labels:
+                split_scores[label][c] = t1.squared(label) + t2.squared(label)
+    rows: list[AssignmentRow] = []
+    for label in labels:
+        templates: dict[str, TemplateRow] = {}
+        for name, ref in tables.items():
+            if ref.reason != "ok":
+                templates[name] = {"status": ref.reason}
+                continue
+            d, mean, var, centered, sq, _, _, _ = _reference_rank(ref, label)
+            templates[name] = {
+                "status": "ok",
+                "D": str(d),
+                "mean": str(mean),
+                "variance": str(var),
+                "centered": str(centered),
+                "std_sq": str(sq),
+                "raw_abs_contrast": str(abs(centered)),
+            }
+        full = tables["full:2-12"]
+        assert full.mean is not None
+        scan = scan_scores[label]
+        split = split_scores[label]
+        max_scan, max_split = max(scan.values()), max(split.values())
+        rank = min_ranks[label]
+        encoded_ranks: dict[str, int | str] = dict(ranks[label])
+        rows.append(
+            {
+                "assignment": sorted(label),
+                "templates": templates,
+                "whole_interval_raw": str(abs(full.values[label] - full.mean)),
+                "scan": {
+                    "value": str(max_scan),
+                    "winner": next(name for name, value in scan.items() if value == max_scan),
+                    "considered": len(scan),
+                },
+                "scale_balanced": {
+                    "min_rank": str(rank),
+                    "tail": str(Fraction(sum(r <= rank for r in min_ranks.values()), len(labels))),
+                    "obs_ranks": encoded_ranks,
+                },
+                "segmentation": {
+                    "value": str(max_split),
+                    "split": next(c for c, v in split.items() if v == max_split),
+                    "considered": len(split),
+                },
+            }
+        )
+    covariances: dict[tuple[str, str], Fraction] = {}
+    for name, x in tables.items():
+        if x.mean is None:
+            continue
+        for other, y in tables.items():
+            if y.mean is None:
+                continue
+            covariances[name, other] = (
+                sum((x.values[a] * y.values[a] for a in labels), Fraction(0)) / len(labels)
+                - x.mean * y.mean
+            )
+    return FullReference(
+        {"n_assignments": len(labels), "rows": rows},
+        tables,
+        labels,
+        scale_scores,
+        scan_scores,
+        split_scores,
+        covariances,
+    )
+
+
+def test_complete_independent_assignment_table(bank_case: BankFixture) -> None:
+    expected = _independent_full_reference(bank_case)
+    actual_oracle = _build_bank_oracle(bank_case)
+    actual = _full_assignment_table(actual_oracle)
+    expected_rows = {tuple(row["assignment"]): row for row in expected.table["rows"]}
+    actual_rows = {tuple(row["assignment"]): row for row in actual["rows"]}
+    assert actual["n_assignments"] == expected.table["n_assignments"] == 9
+    assert set(actual_rows) == set(expected_rows)
+    assert len(actual["rows"]) == len(actual_rows)
+    for key, reference_row in expected_rows.items():
+        assert actual_rows[key] == reference_row, ("assignment table", key)
+    # Compare independent per-template numerator, denominator, assignment ranks and covariance.
+    actual_values: dict[str, tuple[list[Fraction], Fraction, Fraction]] = {}
+    left = set(range(bank_case.fixed_left_flank.start, bank_case.fixed_left_flank.end))
+    right = set(range(bank_case.fixed_right_flank.start, bank_case.fixed_right_flank.end))
+    for unit in bank_case.units:
+        assert unit.ref_left == len(set(unit.positions) & left)
+        assert unit.ref_right == len(set(unit.positions) & right)
+        assert unit.ref_union == len(set(unit.positions) & (left | right))
+    for name, ref in expected.templates.items():
+        actual_template = actual_oracle.templates[name]
+        assert actual_template.per_unit_target_hits == ref.hits
+        assert actual_template.per_unit_ref_union_hits == ref.reference_hits
+        assert actual_template.total_target == sum(ref.hits.values())
+        assert actual_template.total_ref_union == sum(ref.reference_hits.values())
+        values, mu, var, reason = _template_assignment_values(actual_oracle, name)
+        assert reason == ref.reason
+        if ref.mean is None:
+            assert (values, mu, var) == (None, None, None)
+            continue
+        assert values is not None and mu is not None and var is not None
+        actual_values[name] = values, mu, var
+        for label in expected.labels:
+            rank = _rank_inclusive(values, values[actual_oracle.assignments.index(label)], mu, var)
+            assert (
+                rank.observed,
+                rank.mean,
+                rank.variance,
+                rank.centered,
+                rank.standardized_sq,
+                rank.exceeds,
+                rank.ties,
+                rank.tail,
+            ) == _reference_rank(ref, label), (label, name)
+    for (x, y), cov in expected.covariances.items():
+        xv, xm, _ = actual_values[x]
+        yv, ym, _ = actual_values[y]
+        actual_cov = sum(
+            ((a - xm) * (b - ym) for a, b in zip(xv, yv, strict=True)), Fraction(0)
+        ) / len(xv)
+        assert actual_cov == cov, (x, y)
+    for label in expected.labels:
+        scan_value, _, scan_detail = _scan_for_assignment(actual_oracle, label)
+        ref_scan = expected.scan_scores[label]
+        assert scan_detail["scores"] == ref_scan
+        assert scan_detail["ties"] == [
+            n for n, v in ref_scan.items() if v == max(ref_scan.values())
+        ]
+        scale_rank, _, scale_detail = _scale_balanced_for_assignment(actual_oracle, label)
+        assert scale_detail["maxima"] == expected.scale_scores[label]
+        assert isinstance(scale_rank, Fraction)
+        seg_value, _, seg_detail = _segmentation_for_assignment(actual_oracle, label)
+        ref_split = expected.split_scores[label]
+        assert seg_detail["scores"] == ref_split
+        assert seg_detail["ties"] == [
+            c for c, v in ref_split.items() if v == max(ref_split.values())
+        ]
+        # Procedure-specific inclusive tails for each label; reference law built independently.
+        for field in ("scan", "segmentation"):
+            actual_scores = [
+                _measured(row["scan"]["value"] if field == "scan" else row["segmentation"]["value"])
+                for row in actual_rows.values()
+            ]
+            score = scan_value if field == "scan" else seg_value
+            assert isinstance(score, Fraction)
+            ref_scores = [
+                max(v.values())
+                for v in (
+                    expected.scan_scores if field == "scan" else expected.split_scores
+                ).values()
+            ]
+            assert sum(v >= score for v in actual_scores) == sum(
+                v >= max((ref_scan if field == "scan" else ref_split).values()) for v in ref_scores
+            )
+        raw = _measured(actual_rows[tuple(sorted(label))]["whole_interval_raw"])
+        ref_full = expected.templates["full:2-12"]
+        assert ref_full.mean is not None
+        dist = abs(ref_full.values[label] - ref_full.mean)
+        assert sum(
+            _measured(row["whole_interval_raw"]) >= raw for row in actual_rows.values()
+        ) == sum(abs(v - ref_full.mean) >= dist for v in ref_full.values.values())
+
+
+def test_unequal_margin_empirical_centering() -> None:
+    units = tuple(
+        Unit(
+            library="L",
+            name=f"u{i}",
+            stratum="A" if i < 2 else "B",
+            selected=i == 0,
+            positions=(i,),
+            hits={"T": int(i == 0), "R": int(i != 0)},
+        )
+        for i in range(3)
+    )
+    assignments = _stratified_assignments(units, {"A": 1, "B": 0})
+    per = {u.key: Fraction(u.hits["T"]) - Fraction(u.hits["R"], 2) for u in units}
+    values, mean, variance = _empirical_moments(per, assignments)
+    assert values == [Fraction(1), Fraction(-1, 2)]
+    assert mean == Fraction(1, 4)
+    assert variance == Fraction(9, 16)
+    result = _rank_inclusive(values, Fraction(1), mean, variance)
+    assert result.centered == Fraction(3, 4)
+    assert result.standardized_sq == 1 and result.tail == 1 and result.ties == 2
+    fixed = _stratified_assignments(units, {"A": 1, "B": 1})
+    fixed_values, fixed_mean, fixed_var = _empirical_moments(per, fixed)
+    assert fixed_values == [Fraction(1, 2), Fraction(-1)]
+    assert fixed_mean == Fraction(-1, 4) and fixed_var == Fraction(9, 16)
+    assert _formula_moments_stratified(per, units, {"A": 1, "B": 1}) == (fixed_mean, fixed_var)
+
+
+def _directional_conjunction(
+    left_pos: Fraction, right_pos: Fraction, left_neg: Fraction, right_neg: Fraction
+) -> tuple[Fraction, Fraction, Fraction]:
+    pos = max(left_pos, right_pos)
+    neg = max(left_neg, right_neg)
+    return pos, neg, min(Fraction(1), 2 * min(pos, neg))
+
+
+@dataclass(frozen=True)
+class FictionalObservation:
+    body: int
+    left: int
+    right: int
+    body_exposure: int = 1
+    left_exposure: int = 1
+    right_exposure: int = 1
+
+
+def _relative_contrasts(row: FictionalObservation) -> tuple[Fraction, Fraction, Fraction]:
+    body = Fraction(row.body, row.body_exposure)
+    left = Fraction(row.left, row.left_exposure)
+    right = Fraction(row.right, row.right_exposure)
+    pooled = Fraction(row.left + row.right, row.left_exposure + row.right_exposure)
+    return body - left, body - right, body - pooled
+
+
+def _component_effect(
+    rows: tuple[FictionalObservation, ...], selected: int
+) -> tuple[Fraction, Fraction, Fraction]:
+    contrasts = [_relative_contrasts(row) for row in rows]
+    others = [v for i, v in enumerate(contrasts) if i != selected]
+    chosen = contrasts[selected]
+    a, b, c = (chosen[k] - sum((v[k] for v in others), Fraction(0)) / len(others) for k in range(3))
+    return a, b, c
+
+
+def _one_sided_rank(null: Sequence[Fraction], observed: Fraction) -> tuple[Fraction, Fraction]:
+    return (
+        Fraction(sum(v >= observed for v in null), len(null)),
+        Fraction(sum(v <= observed for v in null), len(null)),
+    )
+
+
+def _partial_null_law(
+    null_side: Literal["left", "right"], change_sign: Literal[-1, 1]
+) -> list[tuple[Fraction, Fraction, Fraction, Fraction, Fraction, Fraction, Fraction]]:
+    # Four fictional exchangeable clusters, exactly one assigned B uniformly;
+    # depth normalized by fixed channel exposure of two bases. The body and true
+    # null flank have identical potential outcomes under A and B for each unit.
+    baseline = tuple(
+        FictionalObservation(20, left, right, 2, 2, 2)
+        for left, right in [(8, 8), (10, 10), (12, 12), (14, 14)]
+    )
+    # Independent sharp-null reference uses fixed baseline potential outcomes,
+    # not the changed treated observations. The selected B changes only one
+    # flank by 8 counts; body itself is unchanged.
+    reference = [_component_effect(baseline, i) for i in range(4)]
+    left_null = [x[0] for x in reference]
+    right_null = [x[1] for x in reference]
+    law: list[tuple[Fraction, Fraction, Fraction, Fraction, Fraction, Fraction, Fraction]] = []
+    for i, row in enumerate(baseline):
+        # Positive relative change means the changed flank decreases.
+        change = -change_sign * 8
+        treated = FictionalObservation(
+            row.body,
+            row.left + (change if null_side == "right" else 0),
+            row.right + (change if null_side == "left" else 0),
+            row.body_exposure,
+            row.left_exposure,
+            row.right_exposure,
+        )
+        observed = tuple(treated if j == i else r for j, r in enumerate(baseline))
+        left_effect, right_effect, pooled = _component_effect(observed, i)
+        # Sharp invariance of null component across interventions.
+        true_component = 0 if null_side == "left" else 1
+        assert (left_effect, right_effect)[true_component] == reference[i][true_component]
+        assert (left_effect, right_effect)[1 - true_component] - reference[i][
+            1 - true_component
+        ] == change_sign * 4
+        assert pooled - reference[i][2] == change_sign * 2
+        assert all(x.body == y.body for x, y in zip(observed, baseline, strict=True))
+        lp, ln = _one_sided_rank(left_null, left_effect)
+        rp, rn = _one_sided_rank(right_null, right_effect)
+        pos, neg, both = _directional_conjunction(lp, rp, ln, rn)
+        law.append((lp, rp, ln, rn, pos, neg, both))
+    return law
+
+
+@pytest.mark.parametrize("null_side", ["left", "right"])
+@pytest.mark.parametrize("change_sign", [-1, 1])
+def test_partial_null_observation_law(
+    null_side: Literal["left", "right"], change_sign: Literal[-1, 1]
+) -> None:
+    law = _partial_null_law(null_side, change_sign)
+    assert len(law) == 4
+    side_pos, side_neg = (0, 2) if null_side == "left" else (1, 3)
+    assert Counter(row[side_pos] for row in law) == Counter(Fraction(i, 4) for i in range(1, 5))
+    assert Counter(row[side_neg] for row in law) == Counter(Fraction(i, 4) for i in range(1, 5))
+    # One true component under each directional conjunction; count exactly at
+    # every attainable threshold including two-direction Bonferroni thresholds.
+    for a in sorted(
+        {
+            Fraction(0),
+            Fraction(1, 20),
+            *(Fraction(i, 4) for i in range(1, 5)),
+            *(row[6] for row in law),
+        }
+    ):
+        positive_component = sum(row[side_pos] <= a for row in law)
+        negative_component = sum(row[side_neg] <= a for row in law)
+        positive = sum(row[4] <= a for row in law)
+        negative = sum(row[5] <= a for row in law)
+        both = sum(row[6] <= a for row in law)
+        assert positive_component == negative_component == int(4 * a)
+        assert positive <= positive_component and negative <= negative_component
+        assert Fraction(both, 4) <= a
+        for lp, rp, ln, rn, pos, neg, both_p in law:
+            assert pos == max(lp, rp) and neg == max(ln, rn)
+            assert both_p == min(Fraction(1), 2 * min(pos, neg))
+    # Discriminating exact counts at nontrivial attainable levels.
+    assert sum(row[4] <= Fraction(1, 4) for row in law) == int(change_sign == 1)
+    assert sum(row[5] <= Fraction(1, 4) for row in law) == int(change_sign == -1)
+    assert sum(row[6] <= Fraction(1, 2) for row in law) == 1
+    assert sum(row[6] <= Fraction(1, 20) for row in law) == 0
+
+
+def _relative_direction(left: Fraction, right: Fraction) -> str:
+    if left > 0 and right > 0:
+        return "positive"
+    if left < 0 and right < 0:
+        return "negative"
+    return "discordant"
+
+
+def _attribution(
+    left: Fraction, right: Fraction, valid_reference: bool, adjusted_p: Fraction | None
+) -> str:
+    if not valid_reference or adjusted_p is None or adjusted_p > Fraction(1, 20):
+        return "descriptive_only"
+    if _relative_direction(left, right) == "discordant":
+        return "descriptive_only"
+    return "relative_conjunction"
+
+
+def test_drifting_flanks_descriptive_only() -> None:
+    a = FictionalObservation(10, 5, 5)
+    opposing = FictionalObservation(10, 2, 8)
+    concordant = FictionalObservation(10, 2, 2)
+    for changed, expected in [
+        (opposing, (Fraction(3), Fraction(-3), Fraction(0))),
+        (concordant, (Fraction(3), Fraction(3), Fraction(3))),
+    ]:
+        assert changed.body == a.body
+        result = _component_effect((a, changed), 1)
+        assert result == expected
+        assert _attribution(result[0], result[1], False, None) == "descriptive_only"
+    assert _relative_direction(Fraction(3), Fraction(-3)) == "discordant"
+    assert _relative_direction(Fraction(3), Fraction(3)) == "positive"
+    assert _attribution(Fraction(3), Fraction(-3), True, Fraction(1, 100)) == "descriptive_only"
+    assert _attribution(Fraction(3), Fraction(3), True, Fraction(1, 100)) == "relative_conjunction"
+    assert _attribution(Fraction(3), Fraction(3), True, Fraction(1, 10)) == "descriptive_only"
+
+
+def _joint_scan_values(
+    v1: Sequence[Fraction],
+    v2: Sequence[Fraction],
+    mu1: Fraction,
+    mu2: Fraction,
+    var1: Fraction,
+    var2: Fraction,
+) -> list[Fraction]:
+    return [max((x - mu1) ** 2 / var1, (y - mu2) ** 2 / var2) for x, y in zip(v1, v2, strict=True)]
+
+
+def _compare_joint_integer_reference(
+    units: tuple[Unit, ...],
+    assignments: Sequence[Assignment],
+    v1: Sequence[Fraction],
+    v2: Sequence[Fraction],
+    scan: Sequence[Fraction],
+    margin: int,
+    first: tuple[set[int], set[int]],
+    second: tuple[set[int], set[int]],
+) -> None:
+    literal_labels = [set(c) for c in combinations(range(len(units)), margin)]
+    expected_labels = [frozenset(units[i].key for i in label) for label in literal_labels]
+
+    def contrasts(target: set[int], reference: set[int]) -> list[Fraction]:
+        return [
+            Fraction(len(a & target), len(target)) - Fraction(len(a & reference), len(reference))
+            for a in literal_labels
+        ]
+
+    x, y = contrasts(*first), contrasts(*second)
+    ex = sum(x, Fraction(0)) / len(x)
+    ey = sum(y, Fraction(0)) / len(y)
+    vx = sum((v * v for v in x), Fraction(0)) / len(x) - ex * ex
+    vy = sum((v * v for v in y), Fraction(0)) / len(y) - ey * ey
+    expected = {
+        label: (a, b, max((a - ex) ** 2 / vx, (b - ey) ** 2 / vy))
+        for label, a, b in zip(expected_labels, x, y, strict=True)
+    }
+    assert len(scan) == len(assignments) == len(expected)
+    actual = {a: (x, y, z) for a, x, y, z in zip(assignments, v1, v2, scan, strict=True)}
+    assert actual == expected
+    for a, (_, _, s) in expected.items():
+        assert Fraction(sum(v >= actual[a][2] for v in scan), len(scan)) == Fraction(
+            sum(v[2] >= s for v in expected.values()), len(expected)
+        )
+
+
+@dataclass(frozen=True)
+class NestedRow:
+    name: str
+    cluster: str
+    target: int
+    reference: int
+
+
+def _cluster_allocations(rows: tuple[NestedRow, ...]) -> list[frozenset[str]]:
+    cluster_names = tuple(dict.fromkeys(row.cluster for row in rows))
+    units = tuple(
+        Unit(library="cluster", name=name, stratum="S", selected=i == 0, positions=(), hits={})
+        for i, name in enumerate(cluster_names)
+    )
+    assignments = _stratified_assignments(units, {"S": 1})
+    return [
+        frozenset(r.name for r in rows if ("cluster", r.cluster) in label) for label in assignments
+    ]
+
+
+def test_nested_cluster_and_cancelling_region_controls() -> None:
+    nested = (
+        NestedRow("r1", "C1", 1, 0),
+        NestedRow("r2", "C1", 1, 0),
+        NestedRow("r3", "C2", 0, 1),
+        NestedRow("r4", "C2", 0, 1),
+    )
+    labels = _cluster_allocations(nested)
+    assert labels == [frozenset({"r1", "r2"}), frozenset({"r3", "r4"})]
+
+    def score(selected: frozenset[str]) -> Fraction:
+        return Fraction(sum(row.target for row in nested if row.name in selected), 2) - Fraction(
+            sum(row.reference for row in nested if row.name in selected), 2
+        )
+
+    assert [score(a) for a in labels] == [1, -1]
+    read_units = tuple(
+        Unit(
+            library="L",
+            name=r.name,
+            stratum="S",
+            selected=i < 2,
+            positions=(),
+            hits={"T": r.target, "R": r.reference},
+        )
+        for i, r in enumerate(nested)
+    )
+    wrong = [
+        frozenset(name for _, name in a) for a in _stratified_assignments(read_units, {"S": 2})
+    ]
+    assert len(wrong) == 6 and frozenset({"r1", "r3"}) in wrong
+    assert Counter(score(a) for a in wrong) == {Fraction(1): 1, Fraction(0): 4, Fraction(-1): 1}
+    # Whole body sums cancel while two subregions carry genuine opposite signs.
+    units = tuple(
+        Unit(
+            library="L",
+            name=f"u{i}",
+            stratum="S",
+            selected=i < 2,
+            positions=(i,),
+            hits={"left": int(i < 2), "right": int(i >= 2), "ref": 1},
+        )
+        for i in range(4)
+    )
+    assignments = _stratified_assignments(units, {"S": 2})
+    obs = frozenset(u.key for u in units if u.selected)
+    left = {u.key: Fraction(u.hits["left"], 2) - Fraction(u.hits["ref"], 4) for u in units}
+    right = {u.key: Fraction(u.hits["right"], 2) - Fraction(u.hits["ref"], 4) for u in units}
+    lv, lm, lvar = _empirical_moments(left, assignments)
+    rv, rm, rvar = _empirical_moments(right, assignments)
+    assert lv is not None and rv is not None and lm is not None and rm is not None
+    assert lvar is not None and rvar is not None
+    idx = assignments.index(obs)
+    assert (lv[idx], rv[idx]) == (Fraction(1, 2), Fraction(-1, 2))
+    full = {key: (left[key] + right[key]) / 2 for key in left}
+    fv, fm, fvar = _empirical_moments(full, assignments)
+    assert fv == [Fraction(0)] * 6 and fm == 0 and fvar == 0
+    assert _rank_inclusive(lv, lv[idx], lm, lvar).tail == Fraction(1, 3)
+    assert _rank_inclusive(rv, rv[idx], rm, rvar).tail == Fraction(1, 3)
+
+
+def test_projection_contract_scope_and_roster() -> None:
+    from pydantic import ValidationError
+
+    from iDiffIR.measurement_contract import MeasurementPolicy
+    from tests import test_projection_contract as projection
+
+    case = projection.Fixture.model_validate_json(
+        (Path(__file__).parent / "fixtures/issue67_projection.json").read_bytes()
+    )
+    masks = tuple(set(w) - set(case.excluded) for w in case.raw_windows)
+    assert case.assembly == "fixture:toy-v1" and case.coordinate_system == "0-based-half-open"
+    assert case.strand == "unstranded"
+    assert tuple(map(len, masks)) == case.effective_lengths
+    roster: dict[Key, tuple[int, ...]] = {}
+    for unit in case.units:
+        positions = {
+            p for record in unit.records for a, b, op in record if op == "M" for p in range(a, b)
+        }
+        assert tuple(sorted(positions)) == unit.aligned_positions
+        actual = projection._project(projection._positions(unit), masks)
+        assert actual == tuple(len(positions & m) for m in masks) == unit.hits
+        roster[unit.key] = actual
+    assert len(roster) == 6 and sum(not any(v) for v in roster.values()) == 2
+    assert roster[("B", "Q")] == roster[("B", "P")]
+    assert projection._expand(case.units, projection._sparse(roster)) == roster
+    assert len(projection._indexed(case.units, roster, case.margins)) == 9
+    policy = {
+        "strand": "unstranded",
+        "count_unit": "alignment_record",
+        "unique_mapping": "nh1",
+        "min_mapq": 20,
+        "min_skip_anchor": 8,
+        "min_boundary_anchor": 1,
+        "min_informative_records": 6,
+    }
+    assert MeasurementPolicy.model_validate(policy).count_unit == "alignment_record"
+    with pytest.raises(ValidationError, match="alignment_record"):
+        MeasurementPolicy.model_validate({**policy, "count_unit": "fragment"})
+    # Two different whole-observation groupings yield equal per-base depths.
+    # Thus even exact projection depth cannot identify fragment history.
+    separate = [{0, 1}, {2, 3}]
+    mixed = [{0, 2}, {1, 3}]
+    assert [sum(p in row for row in separate) for p in range(4)] == [
+        sum(p in row for row in mixed) for p in range(4)
+    ]
+    assert [len(row & {0, 1}) for row in separate] != [len(row & {0, 1}) for row in mixed]
