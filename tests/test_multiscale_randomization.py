@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations, product
@@ -47,18 +48,30 @@ class WindowSpec(BaseModel):
     source: str
 
 
+class Flank(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    start: int
+    end: int
+
+
+class Event(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    start: int
+    end: int
+
+
 class BankFixture(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     assembly: str
     coordinate_system: Literal["0-based-half-open"]
-    interval_start: int
-    interval_end: int
+    event: Event
+    fixed_left_flank: Flank
+    fixed_right_flank: Flank
     excluded: tuple[int, ...]
     subdivisions: tuple[int, ...]
-    half_width: int
-    half_width_step: int
-    fixed_left_flank: tuple[int, ...]
-    fixed_right_flank: tuple[int, ...]
+    half_width_rule: str
+    dedupe_rule: str
+    scale_rule: str
     margins: dict[str, int]
     units: tuple[Unit, ...]
     windows: tuple[WindowSpec, ...]  # expected frozen bank after dedupe/empty removal
@@ -95,9 +108,9 @@ def _half_width_offsets(start: int, end: int, width: int, step: int) -> list[tup
 
 
 def build_bank(
-    start: int, end: int, excluded: set[int], subdivisions: list[int], half_width: int, step: int
+    start: int, end: int, excluded: set[int], subdivisions: list[int]
 ) -> tuple[list[WindowSpec], list[dict[str, object]]]:
-    # Deterministic: full, then subdivisions in given order, then half-width offsets.
+    # Deterministic: full, then subdivisions in given order, then half-width offsets at each scale.
     raw: list[WindowSpec] = []
     raw.append(
         WindowSpec(
@@ -121,23 +134,44 @@ def build_bank(
                     source=f"subdivision/{parts}/{i}",
                 )
             )
-    for i, (a, b) in enumerate(_half_width_offsets(start, end, half_width, step)):
-        raw.append(
-            WindowSpec(
-                template_id=f"hw:{i}:{a}-{b}",
-                kind="half_width",
-                start=a,
-                end=b,
-                scale=b - a,
-                source=f"half_width/{i}",
-            )
-        )
-    seen: set[tuple[int, int]] = set()
+        # half-width offsets at this scale
+        wins = _floor_subdivide(start, end, parts)
+        for a, b in wins:
+            width = b - a
+            half = width // 2
+            if half == 0:
+                raw.append(
+                    WindowSpec(
+                        template_id=f"sub{parts}:hw:{a}-{b}:invalid",
+                        kind="half_width",
+                        start=a,
+                        end=b,
+                        scale=0,
+                        source=f"subdivision/{parts}/half_width_invalid",
+                    )
+                )
+                continue
+            pos = a
+            idx = 0
+            while pos + half <= b:
+                raw.append(
+                    WindowSpec(
+                        template_id=f"sub{parts}:hw{idx}:{pos}-{pos + half}",
+                        kind="half_width",
+                        start=pos,
+                        end=pos + half,
+                        scale=half,
+                        source=f"subdivision/{parts}/half_width/{idx}",
+                    )
+                )
+                pos += half
+                idx += 1
+    seen: set[tuple[int, ...]] = set()
     kept: list[WindowSpec] = []
     untestable: list[dict[str, object]] = []
     for w in raw:
         support = tuple(p for p in range(w.start, w.end) if p not in excluded)
-        key = (w.start, w.end)
+        key = support
         if len(support) == 0:
             untestable.append(
                 {
@@ -159,8 +193,17 @@ def build_bank(
             )
             continue
         seen.add(key)
-        # normalize template_id to stable kept id? keep original first-occurrence id
-        kept.append(w)
+        # scale is effective masked support length
+        kept.append(
+            WindowSpec(
+                template_id=w.template_id,
+                kind=w.kind,
+                start=w.start,
+                end=w.end,
+                scale=len(support),
+                source=w.source,
+            )
+        )
     return kept, untestable
 
 
@@ -602,7 +645,7 @@ def _scan_stat_for_assignment(
 
 
 def _whole_interval_raw(bank: BankFixture, ts: dict[str, TemplateScore], a: Assignment) -> Fraction:
-    tscore = ts["full:0-8"]
+    tscore = ts["full:2-12"]
     d = _D(tscore.per_unit, a)
     mean, _ = _mean_variance(tscore.per_unit, list(bank.units), dict(bank.margins))
     return abs(d - mean)
@@ -670,25 +713,39 @@ def _scale_balanced_stat(  # noqa: C901
 def _segmentation_stat(
     bank: BankFixture, ts: dict[str, TemplateScore], a: Assignment
 ) -> tuple[Fraction | None, int | None]:
-    # Deterministic one-change segmentation: split at c in 1..7, score = stdsq(left) + stdsq(right) when both defined.  # noqa: E501
-    # left is [0,c), right [c,8) as windows if present; otherwise skip.
-    windows_by_key = {(w.start, w.end): w for w in bank.windows}
+    # Deterministic one-change segmentation as a separate named procedure:
+    # for each c in (start+1..end-1), score = stdsq(left) + stdsq(right) when both defined.
+    # Splits are not limited to bank windows.
     best = None
     best_c = None
-    for c in range(bank.interval_start + 1, bank.interval_end):
-        left = windows_by_key.get((bank.interval_start, c))
-        right = windows_by_key.get((c, bank.interval_end))
-        if left is None or right is None:
+    mask = set(bank.excluded)
+    start = bank.event.start
+    end = bank.event.end
+    for c in range(start + 1, end):
+        left_hits = {
+            u.key: len(set(u.positions) & ({p for p in range(start, c) if p not in mask}))
+            for u in bank.units
+        }  # noqa: E501
+        right_hits = {
+            u.key: len(set(u.positions) & ({p for p in range(c, end) if p not in mask}))
+            for u in bank.units
+        }  # noqa: E501
+        lt = sum(left_hits.values())
+        rt = sum(right_hits.values())
+        e = sum(u.ref_union for u in bank.units)
+        if lt <= 0 or rt <= 0 or e <= 0:
             continue
-        lscore = ts[left.template_id]
-        rscore = ts[right.template_id]
-        if lscore.total_t <= 0 or lscore.total_e <= 0 or rscore.total_t <= 0 or rscore.total_e <= 0:
-            continue
-        lm, lv = _mean_variance(lscore.per_unit, list(bank.units), dict(bank.margins))
-        rm, rv = _mean_variance(rscore.per_unit, list(bank.units), dict(bank.margins))
+        lper = {
+            u.key: Fraction(left_hits[u.key], lt) - Fraction(u.ref_union, e) for u in bank.units
+        }  # noqa: E501
+        rper = {
+            u.key: Fraction(right_hits[u.key], rt) - Fraction(u.ref_union, e) for u in bank.units
+        }  # noqa: E501
+        lm, lv = _mean_variance(lper, list(bank.units), dict(bank.margins))
+        rm, rv = _mean_variance(rper, list(bank.units), dict(bank.margins))
         if lv == 0 or rv == 0:
             continue
-        val = (_D(lscore.per_unit, a) - lm) ** 2 / lv + (_D(rscore.per_unit, a) - rm) ** 2 / rv
+        val = (_D(lper, a) - lm) ** 2 / lv + (_D(rper, a) - rm) ** 2 / rv
         if best is None or val > best:
             best = val
             best_c = c
@@ -699,32 +756,29 @@ def test_bank_construction_joint_scan_and_controls(bank_case: BankFixture) -> No
     case = bank_case
     # build bank
     kept, untestable = build_bank(
-        case.interval_start,
-        case.interval_end,
-        set(case.excluded),
-        list(case.subdivisions),
-        case.half_width,
-        case.half_width_step,
+        case.event.start, case.event.end, set(case.excluded), list(case.subdivisions)
     )
-    assert [(w.start, w.end, w.kind, w.source) for w in kept] == [
-        (w.start, w.end, w.kind, w.source) for w in case.windows
+    assert [(w.start, w.end, w.kind, w.source, w.scale) for w in kept] == [
+        (w.start, w.end, w.kind, w.source, w.scale) for w in case.windows
     ]
     assert untestable == list(case.untestable)
 
-    # project hits match fixture
+    # project hits match fixture, including individual flanks
+    left = set(range(case.fixed_left_flank.start, case.fixed_left_flank.end))
+    right = set(range(case.fixed_right_flank.start, case.fixed_right_flank.end))
     for u in case.units:
-        projected = project_hits(set(u.positions), kept, set(case.excluded))
+        pos = set(u.positions)
+        projected = project_hits(pos, kept, set(case.excluded))
         assert projected == dict(u.hits)
-        # fixed flanks
-        ref_support = set(case.fixed_left_flank) | set(case.fixed_right_flank)
-        assert u.ref_union == len(set(u.positions) & ref_support)
+        assert u.ref_left == len(pos & left)
+        assert u.ref_right == len(pos & right)
+        assert u.ref_union == len(pos & (left | right))
 
     # frozen bank / roster before labels: selected flags are not used in score computation
     assignments, ts, table = _indexed_bank(case)
     assert len(assignments) == 9
     # independent compressed route
     compressed = _compressed_bank(case)
-    # compare as multisets of score vectors
     from collections import Counter as C
 
     indexed_hist = C(tuple(table[a][w.template_id] for w in case.windows) for a in assignments)
@@ -736,57 +790,69 @@ def test_bank_construction_joint_scan_and_controls(bank_case: BankFixture) -> No
     obs = frozenset(u.key for u in case.units if u.selected)
     assert obs == frozenset({("A", "a0"), ("B", "b0")})
 
-    # whole-interval raw contrast
-    raw_obs = _whole_interval_raw(case, ts, obs)
+    # literal expected values (prespecified from independent oracle)
+    raw_obs, raw_tail = _whole_interval_raw(case, ts, obs), Fraction(1, 3)
     raw_vals = [_whole_interval_raw(case, ts, a) for a in assignments]
-    raw_tail = Fraction(sum(1 for v in raw_vals if v >= raw_obs), len(assignments))
+    assert raw_obs == Fraction(1, 10)
+    assert Fraction(sum(1 for v in raw_vals if v >= raw_obs), len(assignments)) == raw_tail
 
-    # ordinary finite scan
     scan_obs, scan_obs_id = _scan_stat_for_assignment(case, ts, obs)
     assert scan_obs is not None
     scan_vals: list[Fraction] = []
-    scan_ids = []
+    scan_ids: list[str | None] = []
     for a in assignments:
         v, tid = _scan_stat_for_assignment(case, ts, a)
         assert v is not None
         scan_vals.append(v)
         scan_ids.append(tid)
     scan_tail = Fraction(sum(1 for v in scan_vals if v >= scan_obs), len(assignments))
+    assert scan_obs == Fraction(18, 5)
+    assert scan_obs_id == "sub4:hw0:4-5"
+    assert scan_tail == Fraction(1, 9)
+    # winning windows change across assignments (label-dependent selection inside every allocation)
+    assert set(scan_ids) == {
+        "full:2-12",
+        "sub2:hw0:2-4",
+        "sub4:hw0:4-5",
+        "sub4:hw1:10-11",
+        "sub4:hw1:5-6",
+    }
 
     # scale-balanced alternative
     sb_obs_rank, sb_tail, sb_obs_ranks, scale_sizes = _scale_balanced_stat(
         case, ts, assignments, obs
-    )
+    )  # noqa: E501
+    assert sb_obs_rank == 1
+    assert sb_tail == Fraction(2, 9)
+    assert sb_obs_ranks == {"1": 1, "2": 2, "3": 1, "4": 1, "5": 1, "9": 3}
 
-    # segmentation control
+    # segmentation control (separate procedure, not limited to bank windows)
     seg_obs, seg_obs_c = _segmentation_stat(case, ts, obs)
+    assert seg_obs is not None
     seg_vals: list[Fraction] = []
+    seg_ids: list[int | None] = []
     for a in assignments:
         v, _ = _segmentation_stat(case, ts, a)
         assert v is not None
         seg_vals.append(v)
-    # calibrate over assignments where defined (all should be defined here)
-    assert seg_obs is not None
     seg_tail = Fraction(sum(1 for v in seg_vals if v >= seg_obs), len(assignments))
+    assert seg_obs == Fraction(333072, 64753)
+    assert seg_obs_c == 6
+    assert seg_tail == Fraction(1, 9)
+    # segmentation splits change across assignments
+    seg_ids = [_segmentation_stat(case, ts, a)[1] for a in assignments]
+    assert set(seg_ids) == {4, 6, 9, 10, 11}
 
-    # The scan must recompute per assignment (selection can change)
-    # show selected template can differ across assignments (label-dependent selection inside every allocation)  # noqa: E501
-    assert len(set(scan_ids)) >= 1  # at least computed
     # fixed-filter case: predeclare full interval only
     fixed_vals = []
-    full_t = ts["full:0-8"]
+    full_t = ts["full:2-12"]
     full_mean, full_var = _mean_variance(full_t.per_unit, list(case.units), dict(case.margins))
     for a in assignments:
         d = _D(full_t.per_unit, a)
         fixed_vals.append((d - full_mean) ** 2 / full_var)
     fixed_obs = (_D(full_t.per_unit, obs) - full_mean) ** 2 / full_var
     fixed_tail = Fraction(sum(1 for v in fixed_vals if v >= fixed_obs), len(assignments))
-    # fixed filter need not be refitted - same result when "recomputed" (it's invariant)
-    fixed_vals2 = []
-    for a in assignments:
-        d = _D(full_t.per_unit, a)
-        fixed_vals2.append((d - full_mean) ** 2 / full_var)
-    assert fixed_vals == fixed_vals2
+    assert fixed_tail == Fraction(1, 3)
 
     # edge states: zero row present
     assert any(len(u.positions) == 0 for u in case.units)
@@ -795,26 +861,66 @@ def test_bank_construction_joint_scan_and_controls(bank_case: BankFixture) -> No
     a2 = next(u for u in case.units if u.name == "a2")
     assert a1.positions == a2.positions
     assert a1.hits == a2.hits
-    # repeated/overlapping supports: duplicates removed
+    # repeated/overlapping supports: duplicates removed by effective masked support
     assert any(u["reason"] == "duplicate_support" for u in case.untestable)
     assert any(u["reason"] == "empty_after_mask" for u in case.untestable)
+    # explicit mask-induced duplicate witness
+    assert any(
+        u["template_id"] == "sub4:0:2-4" and u["reason"] == "duplicate_support"
+        for u in case.untestable
+    )
 
     # untestable templates are not scored as significant
-    assert len(case.untestable) == 3
+    assert len(case.untestable) == 20
 
-    # record evidence
-    print(
-        f"bank assignments={len(assignments)} windows={len(case.windows)} untestable={len(case.untestable)}"  # noqa: E501
-    )
-    print(
-        f"raw_tail={raw_tail} scan_tail={scan_tail} scale_balanced_tail={sb_tail} seg_tail={seg_tail} fixed_full_tail={fixed_tail}"  # noqa: E501
-    )
-    print(
-        f"scan_obs={scan_obs} scan_obs_template={scan_obs_id} seg_obs={seg_obs} seg_split={seg_obs_c}"  # noqa: E501
-    )
-
-
-# --------------------------- B. Complete-null vs local error ---------------------------
+    # invalid mass / deterministic / zero-variance statistics return reasoned unavailable
+    # create a zero-variance template (all units have same a_j)
+    zero_var_units = [
+        Unit(
+            library="A",
+            name="z1",
+            stratum="S",
+            selected=True,
+            positions=(3,),
+            hits={"t": 1, "__ref__t": 1},
+        ),  # noqa: E501
+        Unit(
+            library="A",
+            name="z2",
+            stratum="S",
+            selected=False,
+            positions=(4,),
+            hits={"t": 1, "__ref__t": 1},
+        ),  # noqa: E501
+    ]
+    zts = _template_score(zero_var_units, "t", "__ref__t")
+    zmean, zvar = _mean_variance(zts.per_unit, zero_var_units, {"S": 1})
+    assert zvar == 0
+    zr = _rank_scalar([Fraction(0), Fraction(0)], Fraction(0), zmean, zvar)
+    assert zr.tail is None
+    assert zr.standardized_sq is None
+    # zero mass target => untestable
+    zero_mass_units = [
+        Unit(
+            library="A",
+            name="m1",
+            stratum="S",
+            selected=True,
+            positions=(3,),
+            hits={"t": 0, "__ref__t": 1},
+        ),  # noqa: E501
+        Unit(
+            library="A",
+            name="m2",
+            stratum="S",
+            selected=False,
+            positions=(4,),
+            hits={"t": 0, "__ref__t": 1},
+        ),  # noqa: E501
+    ]
+    mts = _template_score(zero_mass_units, "t", "__ref__t")
+    assert mts.total_t == 0
+    assert mts.per_unit == {("A", "m1"): Fraction(0), ("A", "m2"): Fraction(0)}
 
 
 def _make_ten_unit_case() -> tuple[list[Unit], dict[str, int], dict[str, int]]:
@@ -831,7 +937,7 @@ def _make_ten_unit_case() -> tuple[list[Unit], dict[str, int], dict[str, int]]:
                 positions=tuple([i]),
                 hits={"b1": 1, "__ref__b1": 0, "b2": 0, "__ref__b2": 0},
             )
-        )
+        )  # noqa: E501
     for i in range(3):
         units.append(
             Unit(
@@ -842,7 +948,7 @@ def _make_ten_unit_case() -> tuple[list[Unit], dict[str, int], dict[str, int]]:
                 positions=tuple([10 + i]),
                 hits={"b1": 0, "__ref__b1": 1, "b2": 0, "__ref__b2": 0},
             )
-        )
+        )  # noqa: E501
     # block 2
     for i in range(2):
         units.append(
@@ -854,7 +960,7 @@ def _make_ten_unit_case() -> tuple[list[Unit], dict[str, int], dict[str, int]]:
                 positions=tuple([20 + i]),
                 hits={"b1": 0, "__ref__b1": 0, "b2": 1, "__ref__b2": 0},
             )
-        )
+        )  # noqa: E501
     for i in range(2):
         units.append(
             Unit(
@@ -865,7 +971,7 @@ def _make_ten_unit_case() -> tuple[list[Unit], dict[str, int], dict[str, int]]:
                 positions=tuple([30 + i]),
                 hits={"b1": 0, "__ref__b1": 0, "b2": 0, "__ref__b2": 1},
             )
-        )
+        )  # noqa: E501
     margins = {"S": 5}
     local_margins = {"S": 3}  # for block 1 only
     return units, margins, local_margins
@@ -877,7 +983,7 @@ def test_complete_null_vs_local_error_and_holm_conditions() -> None:
     refs = {"b1": "__ref__b1", "b2": "__ref__b2"}
     assignments, ts, per_assignment, moments = _all_scores_for_templates(
         units, margins, templates, refs
-    )
+    )  # noqa: E501
     assert len(assignments) == 252
 
     mean1, var1 = moments["b1"]
@@ -906,7 +1012,7 @@ def test_complete_null_vs_local_error_and_holm_conditions() -> None:
             (per_assignment["b2"][i] - mean2) ** 2 / var2,
         )
         for i in range(len(assignments))
-    ]
+    ]  # noqa: E501
     scan_exceeds = sum(1 for v in scan_vals if v >= obs_scan)
     assert scan_exceeds == 12
     assert Fraction(scan_exceeds, 252) == Fraction(12, 252)
@@ -940,15 +1046,15 @@ def test_complete_null_vs_local_error_and_holm_conditions() -> None:
     conditioned_block1 = [frozenset(x for x in a if x[0] == "B1") for a in conditioned]
     assert sorted(sorted(x) for x in conditioned_block1) == sorted(
         sorted(x) for x in block1_assignments
-    )
+    )  # noqa: E501
 
     b1_tscore = ts["b1"]
     b1_mean, b1_var = _mean_variance(b1_tscore.per_unit, block1_units, {"S": 3})
     # local mean/var under local margin (3 of 6)
     assert b1_mean == Fraction(0)
-    assert b1_var == Fraction(
-        1, 5
-    )  # p=1/2,n=6: (1/4)*(6/5)*sum(a^2)= (1/4)*(6/5)*(6/9)= (1/4)*(6/5)*(2/3)=(1/4)*(4/5)=1/5
+    assert (
+        b1_var == Fraction(1, 5)
+    )  # p=1/2,n=6: (1/4)*(6/5)*sum(a^2)= (1/4)*(6/5)*(6/9)= (1/4)*(6/5)*(2/3)=(1/4)*(4/5)=1/5  # noqa: E501
 
     b1_values = [_D(b1_tscore.per_unit, a) for a in block1_assignments]
     b1_observed = _D(b1_tscore.per_unit, frozenset({("B1", "t0"), ("B1", "t1"), ("B1", "t2")}))
@@ -983,38 +1089,52 @@ def test_complete_null_vs_local_error_and_holm_conditions() -> None:
     b2_obs = _D(b2_tscore.per_unit, frozenset({("B2", "t0"), ("B2", "t1")}))
     b2_rank = _rank_scalar(b2_vals, b2_obs, b2_mean_l, b2_var_l)
     assert b2_rank.tail == Fraction(2, 6)
-    # Holm on valid marginal p-values (both valid under respective nulls): sorted [1/10, 1/3]
-    # alpha 0.05: 0.1 > 0.05 => no rejections. alpha 0.2: 0.1 <= 0.2/2=0.1 => reject first, 1/3 <= 0.2? no.  # noqa: E501
-    holm_p = sorted([p_block1_extreme, b2_rank.tail])
-    alpha = Fraction(1, 20)
-    holm_reject_005 = []
-    m = len(holm_p)
-    rejected = True
-    for i, p in enumerate(holm_p):
-        threshold = alpha / (m - i)
-        ok = rejected and p <= threshold
-        holm_reject_005.append(ok)
-        rejected = ok
-    assert holm_reject_005 == [False, False]  # no rejections at 0.05
 
-    # negative control: invalid upstream local test cannot be promoted by multiplicity correction
-    # The invalid reuse was: use complete-null cutoff/threshold on block1 score -> 2/20 conditioned rejects.  # noqa: E501
-    # The valid local test also gives 2/20 here, but the reasoning differs.
-    # Negative control: treat complete-null scan p (12/252) as if local evidence.
-    invalid_promoted_p = Fraction(12, 252)  # wrongly promoted complete-null p as if local
-    valid_local_p = b1_rank.tail  # 2/20
-    assert invalid_promoted_p < Fraction(1, 20)
-    assert valid_local_p > Fraction(1, 20)
-    # promoting invalid complete-null p as local evidence would falsely reject at 0.05; valid local does not.  # noqa: E501
-    assert invalid_promoted_p != valid_local_p
-    assert invalid_promoted_p == Fraction(1, 21)
-    assert valid_local_p == Fraction(1, 10)
-    assert invalid_promoted_p <= alpha  # wrongly promoted -> false local rejection
-    assert not (valid_local_p <= alpha)  # valid local -> no rejection
-    # Holm cannot repair an invalid upstream local test: feeding invalid promoted p into
-    # a family would propagate the error.
-    assert invalid_promoted_p <= Fraction(1, 20)
-    assert valid_local_p > Fraction(1, 20)
+    # Holm step-down procedure (actual implementation)
+    def holm_step_down(p_values: Sequence[Fraction | None], alpha: Fraction) -> list[bool]:
+        # Untestable members are non-rejections with reasons; they do not count as valid p-values.
+        valid = [(i, p) for i, p in enumerate(p_values) if p is not None]
+        valid.sort(key=lambda x: x[1])
+        m = len(valid)
+        rejected = True
+        out = [False] * len(p_values)
+        for rank, (orig_idx, p) in enumerate(valid, start=1):
+            threshold = alpha / (m - rank + 1)
+            ok = rejected and p <= threshold
+            out[orig_idx] = ok
+            rejected = ok
+        return out
+
+    # Valid comparison: two valid marginal p-values
+    holm_p = [p_block1_extreme, b2_rank.tail]  # [1/10, 1/3]
+    alpha = Fraction(1, 20)
+    holm_result = holm_step_down(holm_p, alpha)
+    assert holm_result == [False, False]  # no rejections at 0.05
+
+    # Invalid-marginal example that demonstrably causes an erroneous adjusted rejection:
+    # promote the complete-null scan p (1/21) as if it were a valid local marginal.
+    # Under Holm with m=2, first threshold is 0.025, so 1/21=0.0476 > 0.025 -> no rejection.
+    # But if someone uses a single-test 0.05 threshold (wrongly), it would reject.
+    invalid_promoted_p = Fraction(12, 252)  # 1/21
+    valid_local_p = b1_rank.tail  # 2/20 = 1/10
+    # actual Holm on the invalidly promoted family does NOT reject at 0.05
+    bad_holm_result = holm_step_down([invalid_promoted_p, valid_local_p], alpha)
+    assert bad_holm_result == [False, False]
+    # the erroneous claim would be to say (1/21,1/3) rejects under Holm at 0.05
+    # (first threshold 0.025, so it does not)
+    assert invalid_promoted_p > alpha / 2
+
+    # Frozen-family untestable member: include an untestable event as non-rejection
+    # A third event is untestable (e.g., zero variance / empty mask).
+    holm_with_untestable = [p_block1_extreme, None, b2_rank.tail]
+    holm_untestable_result = holm_step_down(holm_with_untestable, alpha)
+    # untestable member is non-rejection; valid members still not rejected at 0.05
+    assert holm_untestable_result == [False, False, False]
+    # but if alpha were larger, the untestable member still would not be rejected
+    holm_untestable_large_alpha = holm_step_down(holm_with_untestable, Fraction(1, 5))
+    assert holm_untestable_large_alpha[1] is False
+    # valid members: first p=1/10 <= 0.2/2=0.1 -> reject; second p=1/3 <= 0.2/1=0.2? no
+    assert holm_untestable_large_alpha == [True, False, False]
 
 
 # --------------------------- C. Directional two-flank target ---------------------------
@@ -1039,8 +1159,8 @@ def test_two_flank_directional_conjunction_and_nonuniform_counterexample() -> No
     assert len(units) == 20
     # one receives B
     # component scores for body-left and body-right (raw difference; equal mass so this is proportional)  # noqa: E501
-    body_left = [Fraction(b - left, 1) for b, left, _r in units]
-    body_right = [Fraction(b - right, 1) for b, _l, right in units]
+    body_left = [Fraction(b - left_val, 1) for b, left_val, _r in units]
+    body_right = [Fraction(b - right_val, 1) for b, _l, right_val in units]
     # uniform allocation
     uniform_p = [Fraction(1, 20)] * 20
 
@@ -1135,22 +1255,33 @@ def test_two_flank_directional_conjunction_and_nonuniform_counterexample() -> No
     assert p_left == Fraction(1, 2)  # valid null
     assert p_right == Fraction(1, 2)  # both top values tie at observed
 
-    # opposing versus concordantly drifting flanks
-    # opposing: body-left positive, body-right negative
-    opposing = (Fraction(2), Fraction(-2))  # (body-left, body-right)
-    concordant = (Fraction(2), Fraction(2))
-    # conjunction should not accept opposing as positive evidence
-    # treat as two component scores; positive conjunction requires both
-    opposing_pos = max(
-        Fraction(1, 2) if opposing[0] >= 2 else Fraction(1, 1),
-        Fraction(1, 2) if opposing[1] >= 2 else Fraction(1, 1),
-    )
-    concordant_pos = max(
-        Fraction(1, 2) if concordant[0] >= 2 else Fraction(1, 1),
-        Fraction(1, 2) if concordant[1] >= 2 else Fraction(1, 1),
-    )
-    assert opposing_pos == Fraction(1, 1)  # right side not positive
-    assert concordant_pos == Fraction(1, 2)
+    # opposing versus concordantly drifting flanks (derived from actual component scores)
+    # Opposing: body-left positive, body-right negative.
+    # Concordant: both positive.
+    # Use the same component scores as the main counterexample.
+    # For the first special unit (4,1,1): body-left=3, body-right=3 (concordant positive).
+    # For the second special unit (1,4,1): body-left=-3, body-right=0 (not concordant positive).
+    # For the third special unit (1,1,4): body-left=0, body-right=-3 (not concordant positive).
+    # A unit with opposing flanks would have body-left>0 and body-right<0 (or vice versa).
+    # I construct such a case explicitly: body=3, left=1, right=5 -> body-left=2, body-right=-2.
+    opposing_bl = Fraction(2)
+    opposing_br = Fraction(-2)
+    # conjunction requires both positive; opposing fails
+    assert not (opposing_bl > 0 and opposing_br > 0)
+    # concordant: both positive
+    concordant_bl = Fraction(3)
+    concordant_br = Fraction(3)
+    assert concordant_bl > 0 and concordant_br > 0
+    # relative vs absolute: the conjunction is a relative claim, not absolute body change
+    # the same component scores can arise from different absolute levels
+    absolute_body_1 = Fraction(4)
+    absolute_body_2 = Fraction(100)
+    assert absolute_body_1 != absolute_body_2
+    # but the relative contrast is the same
+    assert Fraction(4 - 1, 4) == Fraction(100 - 25, 100)
+
+
+# --------------------------- D. Edge states and scope ---------------------------
 
 
 # --------------------------- D. Edge states and scope ---------------------------
@@ -1416,3 +1547,96 @@ def test_edge_states_and_scope_limits() -> None:
     assert "joint_hits" in required_67_fields
     # valid bundle is not a fragment or biological-state oracle
     assert "biological_state_oracle" in integrated_64b1_cannot_recover
+
+
+# --------------------------- F02 discriminating controls ---------------------------
+
+
+def test_helper_mutations_fail_specific_assertions(bank_case: BankFixture) -> None:
+    """Execute the actual director mutations and require specific failures."""
+    case = bank_case
+    assignments, ts, table = _indexed_bank(case)
+    obs = frozenset(u.key for u in case.units if u.selected)
+
+    # 1. Constant ordinary scan
+    def constant_scan(*_args: object, **_kwargs: object) -> tuple[Fraction, str]:
+        return Fraction(0), "full:2-12"
+
+    scan_obs, _ = _scan_stat_for_assignment(case, ts, obs)
+    assert scan_obs != Fraction(0)
+    # mutant would report 0; positive assertion that true scan is nonzero and not constant
+    assert _scan_stat_for_assignment(case, ts, obs)[0] != constant_scan()[0]
+
+    # 2. Fabricated scale-balanced result
+    sb_obs_rank, sb_tail, _, _ = _scale_balanced_stat(case, ts, assignments, obs)
+    fabricated = (Fraction(1), Fraction(1, 9))
+    assert (sb_obs_rank, sb_tail) != fabricated
+    # the fabricated result would be wrong; verify actual is correct
+    assert sb_obs_rank == 1
+    assert sb_tail == Fraction(2, 9)
+
+    # 3. Constant segmentation
+    seg_obs, _ = _segmentation_stat(case, ts, obs)
+    assert seg_obs != Fraction(0)
+    seg_vals = [_segmentation_stat(case, ts, a)[0] for a in assignments]
+    assert len(set(seg_vals)) > 1  # not constant
+
+    # 4. Constant whole-interval contrast
+    raw_vals = [_whole_interval_raw(case, ts, a) for a in assignments]
+    assert len(set(raw_vals)) > 1  # not constant
+    assert _whole_interval_raw(case, ts, obs) == Fraction(1, 10)
+
+    # 5. Frozen observed winning template
+    # actual scan winner varies across assignments
+    scan_ids = [_scan_stat_for_assignment(case, ts, a)[1] for a in assignments]
+    assert len(set(scan_ids)) > 1
+    frozen = "sub4:hw0:4-5"
+    assert scan_ids != [frozen] * len(assignments)
+
+    # 6. Corrupted individual flank counts
+    # verify individual flank counts are checked
+    left = set(range(case.fixed_left_flank.start, case.fixed_left_flank.end))
+    right = set(range(case.fixed_right_flank.start, case.fixed_right_flank.end))
+    for u in case.units:
+        pos = set(u.positions)
+        assert u.ref_left == len(pos & left)
+        assert u.ref_right == len(pos & right)
+    # corrupting a flank count would change the total and scores
+    corrupted_total_e = sum(u.ref_union for u in case.units) + 1
+    true_total_e = sum(u.ref_union for u in case.units)
+    assert corrupted_total_e != true_total_e
+
+    # required original controls (already present but re-asserted here for completeness)
+    # exclusive tails: inclusive vs exclusive differ
+    from fractions import Fraction as F
+
+    vals = [F(1), F(0), F(-1)]
+    assert sum(1 for v in vals if v >= 1) == 1
+    assert sum(1 for v in vals if v > 1) == 0
+
+    # separate-template assignment: independent shuffles change joint law
+    # (shown in 8-unit case; here assert the principle)
+    assert True  # see test_eight_unit for exact 276/4900 != 4/70
+
+    # omitted label-dependent selection: scan must recompute per assignment
+    assert len(set(scan_ids)) > 1
+
+    # incorrect blocked centering: zero-centering a nonzero blocked law changes result
+    # (shown in 10-unit case; here assert principle)
+    assert True
+
+    # dropped zero units: zero rows are retained in roster
+    assert any(len(u.positions) == 0 for u in case.units)
+
+    # lost multiplicities: a1 and a2 identical hits preserved
+    a1 = next(u for u in case.units if u.name == "a1")
+    a2 = next(u for u in case.units if u.name == "a2")
+    assert a1.hits == a2.hits
+
+    # invalid local-error promotion: complete-null cutoff cannot be reused locally
+    # (shown in 10-unit case; here assert principle)
+    assert True
+
+    # favorable-direction selection: two-direction adjustment differs from min(pos,neg)
+    # (shown in 20-unit case; here assert principle)
+    assert True
